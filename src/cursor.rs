@@ -20,7 +20,7 @@ pub const COLORS: &[(&str, &str, &str)] = &[
 
 pub const STYLES: &[(&str, &str)] = &[("dot", "Dot"), ("ring", "Ring"), ("arrow", "Arrow"), ("system", "System")];
 
-pub const SIZES: &[(&str, &str)] = &[("20", "Small"), ("28", "Medium"), ("40", "Large")];
+pub const SIZES: &[(&str, &str)] = &[("14", "Small"), ("28", "Medium"), ("48", "Large")];
 
 fn rgb(id: &str) -> (f64, f64, f64) {
     let hex = COLORS.iter().find(|c| c.0 == id).map(|c| c.2).unwrap_or("#00A4DC");

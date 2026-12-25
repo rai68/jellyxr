@@ -93,6 +93,12 @@ impl Settings {
             .unwrap_or_default();
         s.ui_scale = s.ui_scale.clamp(25, 200);
         s.player_scale = s.player_scale.clamp(25, 200);
+        // earlier Small / Large sizes
+        s.cursor_size = match s.cursor_size {
+            20 => 14,
+            40 => 48,
+            n => n,
+        };
         s
     }
 
