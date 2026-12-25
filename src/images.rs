@@ -41,7 +41,7 @@ fn pool() -> &'static Mutex<mpsc::Sender<Job>> {
     })
 }
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     crate::config::cache_dir().join("images")
 }
 
@@ -77,13 +77,14 @@ fn fetch(agent: &ureq::Agent, job: &Job) -> Option<gdk::Texture> {
 }
 
 pub async fn load(api: &Api, spec: &ImgSpec, w: i32, h: i32) -> Option<gdk::Texture> {
-    let path = dir().join(format!(
-        "{}_{}_{w}x{h}_{}.jpg",
-        safe(&spec.item_id),
-        spec.kind,
-        safe(&spec.tag)
-    ));
+    let key = format!("{}_{}_{w}x{h}_{}", safe(&spec.item_id), spec.kind, safe(&spec.tag));
     let urls = (0..3).map(|d| api.image_url(spec, w + d, h + d)).collect();
+    load_urls(&key, urls).await
+}
+
+/// Load any image URL through the worker pool and disk cache (`key` names the cache file).
+pub async fn load_urls(key: &str, urls: Vec<String>) -> Option<gdk::Texture> {
+    let path = dir().join(format!("{}.jpg", safe(key)));
     let (tx, rx) = async_channel::bounded(1);
     pool().lock().unwrap().send(Job { urls, path, tx }).ok()?;
     rx.recv().await.ok().flatten()

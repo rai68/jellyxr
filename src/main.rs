@@ -4,6 +4,8 @@ mod api;
 mod config;
 mod images;
 mod player;
+mod settings;
+mod settings_page;
 mod videohost;
 
 use api::{Api, ApiError, Item};
@@ -12,55 +14,119 @@ use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use settings::Settings;
 
 pub const APP_ID: &str = "io.github.jellyxr";
 
+/// Sizes in px are multiplied by the interface scale (see `scaled_css`).
 const CSS: &str = r#"
-window, .page { background-color: #0f1216; color: #e8eaed; font-size: 20px; }
-headerbar { background: #171b21; min-height: 76px; padding: 4px 10px; box-shadow: none; border: none; }
-headerbar button { min-height: 60px; min-width: 60px; padding: 0 24px; font-size: 21px; font-weight: 600; }
+window, .page { background-color: #101010; color: #ececec; font-size: 20px; }
+headerbar { background: #101010; min-height: 72px; padding: 4px 18px; box-shadow: none; border: none; }
+headerbar button { min-height: 54px; min-width: 54px; padding: 0 20px; font-size: 20px; font-weight: 600;
+                   background: transparent; border-radius: 999px; }
+headerbar button:hover { background: rgba(255,255,255,0.10); }
+headerbar button image { -gtk-icon-size: 24px; }
 .hb-title { font-size: 22px; font-weight: 700; }
-button { min-height: 64px; padding: 0 30px; border-radius: 16px; font-size: 21px; font-weight: 600;
-         background: #262c35; color: #e8eaed; border: none; box-shadow: none; }
-button:hover { background: #343c48; }
-button.primary { background: #00a4dc; color: #00141d; }
-button.primary:hover { background: #33bdf0; }
-button:focus-visible, flowboxchild:focus-visible, gridview > child:focus-visible, row:focus-visible {
-    outline: 4px solid #00a4dc; outline-offset: 2px; }
-entry, passwordentry { min-height: 64px; font-size: 22px; padding: 0 18px; border-radius: 14px;
-         background: #1d222a; color: #fff; border: 2px solid #2c333d; }
+button { min-height: 58px; padding: 0 28px; border-radius: 12px; font-size: 20px; font-weight: 600;
+         background: rgba(255,255,255,0.08); color: #ececec; border: none; box-shadow: none; }
+button:hover { background: rgba(255,255,255,0.16); }
+button.primary, button:checked { background: #00a4dc; color: #ffffff; }
+button.primary:hover, button:checked:hover { background: #24b6ea; }
+button.danger { background: rgba(255,90,80,0.14); color: #ff8a80; }
+button.danger:hover { background: rgba(255,90,80,0.26); }
+button.avatar-btn { padding: 0; min-width: 52px; min-height: 52px; border-radius: 999px; }
+button:focus-visible, row:focus-visible { outline: 3px solid #00a4dc; outline-offset: 2px; }
+flowboxchild:focus-visible .tile-img, gridview > child:focus-visible .tile-img { outline: 4px solid #00a4dc; outline-offset: 0; }
+entry, passwordentry { min-height: 60px; font-size: 21px; padding: 0 18px; border-radius: 12px;
+         background: rgba(255,255,255,0.07); color: #fff; border: 2px solid transparent; }
 entry:focus-within, passwordentry:focus-within { border-color: #00a4dc; }
-.h1 { font-size: 40px; font-weight: 800; }
-.h2 { font-size: 28px; font-weight: 700; margin-top: 18px; }
-.dim { color: #9aa3ad; }
+.h1 { font-size: 44px; font-weight: 800; }
+.h2 { font-size: 26px; font-weight: 700; margin-top: 20px; }
+.dim { color: #a0a0a0; }
 .err { color: #ff8a80; }
-.overview { font-size: 20px; color: #c9ced4; }
-.tile-img { border-radius: 12px; background: #1d222a; }
-.tile-title { font-weight: 600; font-size: 19px; }
-.tile-sub { font-size: 16px; color: #9aa3ad; }
-.noimg { font-size: 18px; color: #6b747e; }
+.overview { font-size: 20px; color: #d0d0d0; }
+.tile-img { border-radius: 10px; background: #1e1e1e; }
+.tile-title { font-weight: 600; font-size: 18px; }
+.tile-sub { font-size: 16px; color: #a0a0a0; }
+.noimg { font-size: 18px; color: #6b6b6b; }
 flowbox, gridview, list { background: transparent; }
-flowboxchild, gridview > child { padding: 10px; border-radius: 18px; }
-flowboxchild:hover, gridview > child:hover, row:hover { background: #1f2630; }
-row { padding: 12px; border-radius: 18px; margin: 4px 0; }
-progressbar.tile-progress trough { min-height: 8px; background: rgba(0,0,0,0.65); border-radius: 0; }
-progressbar.tile-progress progress { min-height: 8px; background: #00a4dc; border-radius: 0; }
-.badge { background: #00a4dc; color: #00141d; border-radius: 999px; min-width: 36px; min-height: 36px;
-         margin: 8px; font-weight: 800; font-size: 20px; }
-scrollbar slider { min-width: 16px; min-height: 16px; border-radius: 8px; background: #48515c; }
-.toast { background: #2a313b; padding: 18px 30px; border-radius: 18px; margin: 28px; font-size: 21px; }
-.nowplaying { background: #171b21; border-top: 3px solid #00a4dc; padding: 12px 24px 16px 24px; }
+flowboxchild, gridview > child { padding: 10px; border-radius: 14px; background: transparent; }
+flowboxchild:hover .tile-img, gridview > child:hover .tile-img { box-shadow: 0 0 0 4px #00a4dc; }
+row { padding: 12px; border-radius: 14px; margin: 4px 0; background: transparent; }
+row:hover { background: rgba(255,255,255,0.06); }
+progressbar.tile-progress trough { min-height: 6px; background: rgba(0,0,0,0.6); border-radius: 0; }
+progressbar.tile-progress progress { min-height: 6px; background: #00a4dc; border-radius: 0; }
+.badge { background: #00a4dc; color: #ffffff; border-radius: 999px; min-width: 34px; min-height: 34px;
+         margin: 8px; font-weight: 800; font-size: 18px; }
+scrollbar { background: transparent; }
+scrollbar slider { min-width: 12px; min-height: 12px; border-radius: 6px; background: rgba(255,255,255,0.25); }
+.toast { background: #262626; padding: 18px 30px; border-radius: 16px; margin: 28px; font-size: 20px; }
+.nowplaying { background: #171717; border-top: 3px solid #00a4dc; padding: 12px 24px 16px 24px; }
 .np-title { font-size: 22px; font-weight: 700; }
-.np-time { font-size: 20px; color: #c9ced4; font-feature-settings: "tnum"; }
-scale.seek trough { min-height: 14px; border-radius: 7px; background: #2c333d; }
-scale.seek highlight { background: #00a4dc; border-radius: 7px; }
-scale.seek slider { min-width: 36px; min-height: 36px; border-radius: 18px; background: #ffffff; margin: -12px; }
+.np-time { font-size: 20px; color: #c9c9c9; font-feature-settings: "tnum"; }
+scale trough { min-height: 8px; border-radius: 4px; background: rgba(255,255,255,0.18); }
+scale highlight { background: #00a4dc; border-radius: 4px; }
+scale slider { min-width: 30px; min-height: 30px; border-radius: 999px; background: #ffffff; margin: -11px; }
 button.stop { background: #b3261e; color: #ffffff; }
-button.stop:hover { background: #d23a30; }
 .video-page { background: #000000; }
 .qc-code { font-size: 80px; font-weight: 800; letter-spacing: 10px; color: #00a4dc; }
+.avatar { border-radius: 999px; background: #00a4dc; color: #ffffff; font-weight: 800; font-size: 22px; }
+.avatar-big { font-size: 52px; }
+.backdrop-fade { background-image: linear-gradient(to bottom, rgba(16,16,16,0.25) 0%, rgba(16,16,16,0.55) 50%, #101010 100%); }
+.card { background: rgba(255,255,255,0.05); border-radius: 16px; padding: 10px 26px; }
+.section { font-size: 15px; font-weight: 800; color: #00a4dc; letter-spacing: 2px; margin-top: 26px; margin-bottom: 4px; }
+.setting-row { min-height: 76px; }
+.setting-name { font-size: 20px; font-weight: 600; }
+.setting-help { font-size: 16px; color: #a0a0a0; }
+.mono { font-family: monospace; font-size: 17px; color: #c9c9c9; }
+switch { min-width: 72px; min-height: 38px; border-radius: 999px; background: rgba(255,255,255,0.18); border: none; }
+switch:checked { background: #00a4dc; }
+switch slider { min-width: 34px; min-height: 34px; border-radius: 999px; background: #ffffff; margin: 2px; }
+.seg button { min-height: 50px; padding: 0 20px; font-size: 18px; }
 "#;
+
+/// Interface scale in percent (Settings → Interface).
+static UI_SCALE: AtomicU32 = AtomicU32::new(100);
+
+/// Scale a size in px by the interface scale.
+fn px(n: i32) -> i32 {
+    ((n as f64) * UI_SCALE.load(Ordering::Relaxed) as f64 / 100.0).round() as i32
+}
+
+/// The stylesheet with every `<number>px` multiplied by the interface scale.
+fn scaled_css() -> String {
+    let f = UI_SCALE.load(Ordering::Relaxed) as f64 / 100.0;
+    let mut out = String::with_capacity(CSS.len());
+    let b = CSS.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let starts_num = c.is_ascii_digit() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'#'));
+        if starts_num {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.') {
+                j += 1;
+            }
+            if CSS[j..].starts_with("px") {
+                let v: f64 = CSS[i..j].parse().unwrap_or(0.0);
+                let scaled = if v == 0.0 { 0.0 } else { (v * f).round().max(1.0) };
+                out.push_str(&format!("{scaled}px"));
+                i = j + 2;
+                continue;
+            }
+            out.push_str(&CSS[i..j]);
+            i = j;
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
+/// Set when the user asks for a restart (e.g. after changing the renderer).
+static RESTART: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -74,11 +140,11 @@ enum Shape {
 impl Shape {
     fn size(self) -> (i32, i32) {
         match self {
-            Shape::Poster => (200, 300),
-            Shape::Wide => (336, 189),
-            Shape::Row => (288, 162),
-            Shape::BigPoster => (320, 480),
-            Shape::BigWide => (560, 315),
+            Shape::Poster => (px(200), px(300)),
+            Shape::Wide => (px(336), px(189)),
+            Shape::Row => (px(288), px(162)),
+            Shape::BigPoster => (px(300), px(450)),
+            Shape::BigWide => (px(520), px(293)),
         }
     }
     fn wide(self) -> bool {
@@ -127,11 +193,43 @@ fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 
 fn padded_vbox(spacing: i32) -> gtk::Box {
     let v = gtk::Box::new(gtk::Orientation::Vertical, spacing);
-    v.set_margin_top(24);
-    v.set_margin_bottom(32);
-    v.set_margin_start(32);
-    v.set_margin_end(32);
+    v.set_margin_top(px(24));
+    v.set_margin_bottom(px(32));
+    v.set_margin_start(px(40));
+    v.set_margin_end(px(40));
     v
+}
+
+fn icon_button(icon: &str, text: &str) -> gtk::Button {
+    let b = gtk::Button::new();
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.append(&gtk::Image::from_icon_name(icon));
+    if !text.is_empty() {
+        row.append(&gtk::Label::new(Some(text)));
+    }
+    b.set_child(Some(&row));
+    b
+}
+
+/// Round avatar: the user's picture, or their initial on the accent colour.
+fn avatar(size: i32, big: bool) -> (gtk::Overlay, gtk::Label, gtk::Picture) {
+    let ov = gtk::Overlay::new();
+    ov.add_css_class("avatar");
+    ov.set_overflow(gtk::Overflow::Hidden);
+    ov.set_size_request(size, size);
+    ov.set_halign(gtk::Align::Center);
+    ov.set_valign(gtk::Align::Center);
+    let l = gtk::Label::new(Some(""));
+    if big {
+        l.add_css_class("avatar-big");
+    }
+    ov.set_child(Some(&l));
+    let pic = gtk::Picture::new();
+    pic.set_content_fit(gtk::ContentFit::Cover);
+    pic.set_can_shrink(true);
+    pic.set_size_request(size, size);
+    ov.add_overlay(&pic);
+    (ov, l, pic)
 }
 
 fn item_subtitle(it: &Item) -> String {
@@ -181,7 +279,13 @@ struct Ui {
     saved_size: Cell<Option<(i32, i32)>>,
     back_btn: gtk::Button,
     home_btn: gtk::Button,
-    logout_btn: gtk::Button,
+    profile_btn: gtk::Button,
+    profile_initial: gtk::Label,
+    profile_pic: gtk::Picture,
+    me: RefCell<Option<api::User>>,
+    avatar_tex: RefCell<Option<gdk::Texture>>,
+    css: gtk::CssProvider,
+    settings: RefCell<Settings>,
     toast_label: gtk::Label,
     toast_rev: gtk::Revealer,
     toast_src: RefCell<Option<glib::SourceId>>,
@@ -201,8 +305,10 @@ struct Ui {
 
 impl Ui {
     fn build(app: &gtk::Application) {
+        let settings = Settings::load();
+        UI_SCALE.store(settings.ui_scale, Ordering::Relaxed);
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
+        provider.load_from_string(&scaled_css());
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
@@ -220,16 +326,22 @@ impl Ui {
             .build();
 
         let header = gtk::HeaderBar::new();
-        let back_btn = gtk::Button::with_label("◀  Back");
-        let home_btn = gtk::Button::with_label("⌂  Home");
-        let logout_btn = gtk::Button::with_label("Sign out");
+        // Steam's window bar already has minimise / maximise / close.
+        header.set_show_title_buttons(false);
+        let back_btn = icon_button("go-previous-symbolic", "Back");
+        let home_btn = icon_button("go-home-symbolic", "Home");
+        let profile_btn = gtk::Button::new();
+        profile_btn.add_css_class("avatar-btn");
+        profile_btn.set_tooltip_text(Some("Profile and settings"));
+        let (av, profile_initial, profile_pic) = avatar(46, false);
+        profile_btn.set_child(Some(&av));
         let title = gtk::Label::new(Some("JellyXR"));
         title.add_css_class("hb-title");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         header.pack_start(&back_btn);
         header.pack_start(&home_btn);
         header.set_title_widget(Some(&title));
-        header.pack_end(&logout_btn);
+        header.pack_end(&profile_btn);
         window.set_titlebar(Some(&header));
 
         let stack = gtk::Stack::new();
@@ -311,7 +423,13 @@ impl Ui {
             saved_size: Cell::new(None),
             back_btn,
             home_btn,
-            logout_btn,
+            profile_btn,
+            profile_initial,
+            profile_pic,
+            me: RefCell::new(None),
+            avatar_tex: RefCell::new(None),
+            css: provider,
+            settings: RefCell::new(settings),
             toast_label,
             toast_rev,
             toast_src: RefCell::new(None),
@@ -350,9 +468,9 @@ impl Ui {
             }
         });
         let w = Rc::downgrade(&ui);
-        ui.logout_btn.connect_clicked(move |_| {
+        ui.profile_btn.connect_clicked(move |_| {
             if let Some(u) = w.upgrade() {
-                u.logout();
+                u.open_settings();
             }
         });
 
@@ -388,6 +506,7 @@ impl Ui {
         if cfg.logged_in() {
             *ui.api.borrow_mut() = Some(Api::new(&cfg.server, &cfg.token, &cfg.user_id));
             ui.show_home();
+            ui.load_profile();
         } else {
             ui.show_login(&cfg.server);
         }
@@ -412,7 +531,8 @@ impl Ui {
         let logged_in = self.api.borrow().is_some();
         self.back_btn.set_visible(h.len() > 1);
         self.home_btn.set_visible(logged_in && h.len() > 1);
-        self.logout_btn.set_visible(logged_in);
+        let in_settings = h.last().map(|e| e.title == "Settings").unwrap_or(false);
+        self.profile_btn.set_visible(logged_in && !in_settings);
         let t = h.last().map(|e| e.title.clone()).unwrap_or_default();
         self.title.set_text(if t.is_empty() { "JellyXR" } else { &t });
         let wt = if t.is_empty() { "JellyXR".to_string() } else { format!("{t} — JellyXR") };
@@ -594,6 +714,10 @@ impl Ui {
             self.toast(&format!("Could not save settings: {e}"));
         }
         *self.api.borrow_mut() = None;
+        self.me.borrow_mut().take();
+        self.avatar_tex.borrow_mut().take();
+        self.profile_pic.set_paintable(None::<&gdk::Paintable>);
+        self.profile_initial.set_text("");
         self.show_login(&cfg.server);
     }
 
@@ -617,6 +741,33 @@ impl Ui {
         }
         *self.api.borrow_mut() = Some(api);
         self.show_home();
+        self.load_profile();
+    }
+
+    /// Fetch the user's name and picture for the header avatar.
+    fn load_profile(self: &Rc<Self>) {
+        let api = self.api();
+        self.run(
+            move || api.me(),
+            |ui, me| {
+                let initial = me.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                ui.profile_initial.set_text(&initial);
+                if let Some(tag) = me.primary_image_tag.clone() {
+                    let url = ui.api().user_image_url(&tag, 160);
+                    let key = format!("user_{}_{}", me.id, tag);
+                    let weak = Rc::downgrade(ui);
+                    glib::spawn_future_local(async move {
+                        if let Some(tex) = images::load_urls(&key, vec![url]).await {
+                            if let Some(u) = weak.upgrade() {
+                                u.profile_pic.set_paintable(Some(&tex));
+                                *u.avatar_tex.borrow_mut() = Some(tex);
+                            }
+                        }
+                    });
+                }
+                *ui.me.borrow_mut() = Some(me);
+            },
+        );
     }
 
     fn show_login(self: &Rc<Self>, server: &str) {
@@ -891,12 +1042,14 @@ impl Ui {
         };
         b.append(&self.image_box(it, shape, &title));
         let t = label(&title, &["tile-title"]);
+        t.set_xalign(0.5);
         t.set_ellipsize(gtk::pango::EllipsizeMode::End);
         t.set_max_width_chars(1);
         t.set_hexpand(true);
         b.append(&t);
         if !sub.is_empty() {
             let s = label(&sub, &["tile-sub"]);
+            s.set_xalign(0.5);
             s.set_ellipsize(gtk::pango::EllipsizeMode::End);
             s.set_max_width_chars(1);
             b.append(&s);
@@ -1070,6 +1223,47 @@ impl Ui {
         (row, info)
     }
 
+    /// The item's backdrop across the top of the page, fading into the background,
+    /// with `content` drawn over it.
+    fn with_backdrop(self: &Rc<Self>, it: &Item, content: &gtk::Box) -> gtk::Widget {
+        let spec = it
+            .backdrop_image_tags
+            .as_ref()
+            .and_then(|v| v.first())
+            .map(|t| api::ImgSpec { item_id: it.id.clone(), kind: "Backdrop", tag: t.clone() })
+            .or_else(|| {
+                match (&it.parent_backdrop_item_id, it.parent_backdrop_image_tags.as_ref().and_then(|v| v.first())) {
+                    (Some(id), Some(t)) => Some(api::ImgSpec { item_id: id.clone(), kind: "Backdrop", tag: t.clone() }),
+                    _ => None,
+                }
+            });
+        let Some(spec) = spec else { return content.clone().upcast() };
+        let h = px(560);
+        // fixed-height frame: the picture and the fade are overlays, so they never grow it
+        let frame = gtk::Overlay::new();
+        let base = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        base.set_size_request(-1, h);
+        frame.set_child(Some(&base));
+        frame.set_valign(gtk::Align::Start);
+        frame.set_overflow(gtk::Overflow::Hidden);
+        let pic = gtk::Picture::new();
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_can_shrink(true);
+        pic.set_opacity(0.55);
+        frame.add_overlay(&pic);
+        let fade = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fade.add_css_class("backdrop-fade");
+        frame.add_overlay(&fade);
+        self.load_image(&pic, Some(spec), 1280, 720);
+        let outer = gtk::Overlay::new();
+        outer.set_child(Some(&frame));
+        content.set_valign(gtk::Align::Start);
+        content.set_margin_top(px(140));
+        outer.add_overlay(content);
+        outer.set_measure_overlay(content, true);
+        outer.upcast()
+    }
+
     fn meta_line(it: &Item) -> String {
         let mut parts: Vec<String> = Vec::new();
         if let (Some(s), Some(c)) = (&it.series_name, it.ep_code()) {
@@ -1117,7 +1311,7 @@ impl Ui {
                         s.series_name.get_or_insert_with(|| series.name.clone());
                     }
                     v.append(&ui.flow(seasons, Shape::Poster));
-                    page.append(&scrolled(&v));
+                    page.append(&scrolled(&ui.with_backdrop(&series, &v)));
                     if ui.is_top(&page) {
                         ui.focus_first();
                     }
@@ -1275,7 +1469,7 @@ impl Ui {
                     info.append(&buttons);
                     info.append(&buttons2);
                     v.append(&head);
-                    page.append(&scrolled(&v));
+                    page.append(&scrolled(&ui.with_backdrop(&it, &v)));
                     if ui.is_top(&page) {
                         if let Some(b) = first {
                             b.grab_focus();
@@ -1320,7 +1514,7 @@ impl Ui {
 
     fn play(self: &Rc<Self>, it: &Item, start: f64) {
         if self.playing.get() {
-            self.toast("A video is already playing. Press ■ Stop in the bar at the bottom first.");
+            self.toast("A video is already playing. Press Back in the video first.");
             return;
         }
         self.playing.set(true);
@@ -1336,8 +1530,9 @@ impl Ui {
             start,
             status: self.status.clone(),
             embed: None,
+            settings: self.settings.borrow().clone(),
         };
-        let embed = std::env::var("JELLYXR_EMBED").map(|v| v != "0").unwrap_or(true);
+        let embed = req.settings.embed_enabled();
         if embed {
             // Player page: the video is drawn into an X11 child window over it.
             let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1457,11 +1652,18 @@ fn main() -> glib::ExitCode {
     // With the software renderer GTK still loads the Vulkan/GL drivers unless told
     // not to (~60 MB on this GPU). Fewer malloc arenas for the worker threads too.
     if std::env::var_os("GSK_RENDERER").is_none() {
+        let renderer = Settings::load().renderer;
         // SAFETY: called before GTK or any other thread starts.
         unsafe {
-            std::env::set_var("GSK_RENDERER", "cairo");
-            if std::env::var_os("GDK_DISABLE").is_none() {
-                std::env::set_var("GDK_DISABLE", "gl,vulkan");
+            match renderer.as_str() {
+                "gl" => std::env::set_var("GSK_RENDERER", "gl"),
+                "vulkan" => std::env::set_var("GSK_RENDERER", "vulkan"),
+                _ => {
+                    std::env::set_var("GSK_RENDERER", "cairo");
+                    if std::env::var_os("GDK_DISABLE").is_none() {
+                        std::env::set_var("GDK_DISABLE", "gl,vulkan");
+                    }
+                }
             }
         }
     }
@@ -1481,5 +1683,12 @@ fn main() -> glib::ExitCode {
         }
         Ui::build(app);
     });
-    app.run()
+    let code = app.run();
+    if RESTART.load(Ordering::SeqCst) {
+        if let Ok(exe) = std::env::current_exe() {
+            // drop our own renderer choice so the new process reads the setting again
+            let _ = std::process::Command::new(exe).env_remove("GSK_RENDERER").env_remove("GDK_DISABLE").spawn();
+        }
+    }
+    code
 }

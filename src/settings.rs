@@ -1,0 +1,124 @@
+//! User preferences (no secrets): ~/.config/jellyxr/settings.json.
+//! The login (server, user id, token) stays in config.json.
+
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::PermissionsExt;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    /// Play videos inside the JellyXR window (else a separate mpv window).
+    pub embed: bool,
+    /// mpv --hwdec value ("no" or "auto-safe").
+    pub hwdec: String,
+    /// GTK renderer: "cairo" (software, lowest RAM), "gl" or "vulkan". Needs restart.
+    pub renderer: String,
+    /// mpv video output preset, see `vo_args`.
+    pub video_output: String,
+    /// Extra mpv options, space separated.
+    pub mpv_extra: String,
+    /// Default streaming bitrate in bit/s; 0 = original file (direct play).
+    pub bitrate: u64,
+    /// Interface scale in percent (25-200).
+    pub ui_scale: u32,
+    /// Player controls scale in percent (25-200).
+    pub player_scale: u32,
+    /// Show mpv's playback statistics overlay.
+    pub show_stats: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            embed: true,
+            hwdec: "no".into(),
+            renderer: "cairo".into(),
+            video_output: "opengl-egl".into(),
+            mpv_extra: String::new(),
+            bitrate: 0,
+            ui_scale: 100,
+            player_scale: 100,
+            show_stats: false,
+        }
+    }
+}
+
+/// (id, label) of the mpv video output presets.
+pub const VIDEO_OUTPUTS: &[(&str, &str)] = &[
+    ("opengl-egl", "OpenGL (EGL) — default"),
+    ("opengl-glx", "OpenGL (GLX)"),
+    ("vulkan", "Vulkan (gpu-next)"),
+    ("software", "Software (X11, high CPU)"),
+];
+
+pub const RENDERERS: &[(&str, &str)] = &[
+    ("cairo", "Software — lowest memory (default)"),
+    ("gl", "OpenGL"),
+    ("vulkan", "Vulkan"),
+];
+
+pub const HWDEC: &[(&str, &str)] = &[("no", "Off — software decoding (default)"), ("auto-safe", "Auto (if available)")];
+
+/// (bit/s, label, max height) of the streaming qualities; 0 = original.
+pub const QUALITIES: &[(u64, &str, u32)] = &[
+    (0, "Original", 0),
+    (20_000_000, "20 Mbps · 1080p", 1080),
+    (10_000_000, "10 Mbps · 1080p", 1080),
+    (6_000_000, "6 Mbps · 1080p", 1080),
+    (4_000_000, "4 Mbps · 720p", 720),
+    (2_000_000, "2 Mbps · 720p", 720),
+    (1_000_000, "1 Mbps · 480p", 480),
+];
+
+pub fn max_height_for(bitrate: u64) -> u32 {
+    QUALITIES.iter().find(|q| q.0 == bitrate).map(|q| q.2).unwrap_or(1080)
+}
+
+fn path() -> std::path::PathBuf {
+    crate::config::config_dir().join("settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s: Settings = std::fs::read_to_string(path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        s.ui_scale = s.ui_scale.clamp(25, 200);
+        s.player_scale = s.player_scale.clamp(25, 200);
+        s
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = crate::config::config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let p = path();
+        std::fs::write(&p, serde_json::to_string_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+    }
+
+    /// mpv options for decoding and video output.
+    pub fn mpv_args(&self) -> Vec<String> {
+        if let Ok(s) = std::env::var("JELLYXR_MPV_ARGS") {
+            if !s.trim().is_empty() {
+                return s.split_whitespace().map(String::from).collect();
+            }
+        }
+        let vo: &[&str] = match self.video_output.as_str() {
+            "opengl-glx" => &["--vo=gpu", "--gpu-api=opengl", "--gpu-context=x11"],
+            "vulkan" => &["--vo=gpu-next", "--gpu-api=vulkan"],
+            "software" => &["--vo=x11"],
+            _ => &["--vo=gpu", "--gpu-api=opengl", "--gpu-context=x11egl"],
+        };
+        let mut a: Vec<String> = vo.iter().map(|s| s.to_string()).collect();
+        a.push(format!("--hwdec={}", if self.hwdec.is_empty() { "no" } else { &self.hwdec }));
+        a.push("--demuxer-max-bytes=96MiB".into());
+        a.push("--demuxer-max-back-bytes=32MiB".into());
+        a.extend(self.mpv_extra.split_whitespace().map(String::from));
+        a
+    }
+
+    pub fn embed_enabled(&self) -> bool {
+        self.embed && std::env::var("JELLYXR_EMBED").map(|v| v != "0").unwrap_or(true)
+    }
+}

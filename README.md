@@ -44,6 +44,22 @@ This builds `cargo build --release` and installs:
 - `~/.local/share/applications/jellyxr.desktop` (`StartupWMClass=io.github.jellyxr`)
 - icons in `~/.local/share/icons/hicolor/`
 
+## Profile & settings
+
+Tap your avatar (top right) for the profile page:
+
+- **Interface**: interface size and player-controls size (25–200 %).
+- **Playback**: default quality (Original, or 20 / 10 / 6 / 4 / 2 / 1 Mbps, which the
+  server transcodes), play inside JellyXR, hardware decoding.
+- **Advanced**: GTK renderer (software / OpenGL / Vulkan, needs a restart; there's a
+  restart button), mpv video output, extra mpv options, poster cache, reset.
+- **Debug**: mpv playback statistics overlay; versions and live memory use.
+- **Sign out**.
+
+Settings live in `~/.config/jellyxr/settings.json` (no secrets). In the player, the
+⚙ icon switches quality on the fly; while transcoding, the speaker list shows the
+file's audio tracks and text subtitles are added from the server.
+
 ## Privacy and security
 
 - `~/.config/jellyxr/config.json` (mode `0600`, directory `0700`) stores **only** the

@@ -6,7 +6,8 @@
 //! The UI reads `Status` and sends commands with `command()` (no keyboard
 //! needed in VR).
 
-use crate::api::{self, Api};
+use crate::api::{self, Api, MediaStream};
+use crate::settings::{self, Settings};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
@@ -54,30 +55,11 @@ pub struct PlayRequest {
     pub status: Shared,
     /// X11 window to draw into (embedded in JellyXR); None = separate mpv window.
     pub embed: Option<u64>,
+    pub settings: Settings,
 }
 
 /// JellyXR's own control bar, drawn by mpv over the video when embedded.
 const BAR_LUA: &str = include_str!("../data/jellyxr-bar.lua");
-
-/// Video output options. Override with JELLYXR_MPV_ARGS="--opt1 --opt2".
-fn mpv_args() -> Vec<String> {
-    if let Ok(s) = std::env::var("JELLYXR_MPV_ARGS") {
-        if !s.trim().is_empty() {
-            return s.split_whitespace().map(String::from).collect();
-        }
-    }
-    [
-        "--hwdec=no",
-        "--vo=gpu",
-        "--gpu-api=opengl",
-        "--gpu-context=x11egl",
-        "--demuxer-max-bytes=96MiB",
-        "--demuxer-max-back-bytes=32MiB",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
-}
 
 /// Large, JellyXR-coloured on-screen controller with window buttons (incl. close),
 /// since the window has no frame and there is no keyboard in VR.
@@ -101,6 +83,7 @@ struct Reporter<'a> {
     item: &'a str,
     source: &'a str,
     session: String,
+    transcoding: bool,
 }
 
 impl Reporter<'_> {
@@ -112,7 +95,7 @@ impl Reporter<'_> {
             "PositionTicks": ticks(pos),
             "IsPaused": paused,
             "CanSeek": true,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": if self.transcoding { "Transcode" } else { "DirectPlay" },
         });
         if let Some(e) = event {
             b["EventName"] = json!(e);
@@ -191,7 +174,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         cmd.arg("--env=DISABLE_GAMESCOPE_WSI=1");
     }
     cmd.arg(MPV_APP)
-        .args(mpv_args())
+        .args(r.settings.mpv_args())
         .arg(format!("--input-ipc-server={}", sock.display()))
         .arg("--idle=once")
         .arg("--force-window=yes")
@@ -204,7 +187,12 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
             .arg("--osd-bar=no")
             .arg("--osd-font-size=40")
             .arg("--cursor-autohide=3000")
-            .arg(format!("--script={}", script.display()));
+            .arg(format!("--script={}", script.display()))
+            .arg(format!(
+                "--script-opts=jellyxr-scale={:.2},jellyxr-bitrate={}",
+                r.settings.player_scale as f64 / 100.0,
+                r.settings.bitrate
+            ));
     } else {
         cmd.arg("--border=no")
             .arg(format!("--x11-name={PLAYER_WM_NAME}"))
@@ -238,7 +226,24 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut w = stream.try_clone().map_err(|e| e.to_string())?;
     let mut rd = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
 
-    let url = r.api.stream_url(&r.item_id, &r.media_source_id);
+    // Media info (bitrate, audio and subtitle streams) for quality switching.
+    let (source_bitrate, streams) = match r.api.item(&r.item_id) {
+        Ok(it) => {
+            let ms = it.media_source();
+            (ms.and_then(|m| m.bitrate).unwrap_or(0), ms.and_then(|m| m.media_streams.clone()).unwrap_or_default())
+        }
+        Err(_) => (0, Vec::new()),
+    };
+    let mut q = Quality {
+        bitrate: r.settings.bitrate,
+        audio: streams.iter().find(|s| s.kind == "Audio").and_then(|s| s.index),
+        session: api::rand_hex(16),
+    };
+    // Original quality is pointless above the file's own bitrate.
+    if source_bitrate > 0 && q.bitrate >= source_bitrate {
+        q.bitrate = 0;
+    }
+    let url = q.url(r);
     let start = if r.start > 1.0 { format!("{:.3}", r.start) } else { "none".to_string() };
     let setup = [
         json!({"command": ["set_property", "http-header-fields", [r.api.auth_only_header()]]}),
@@ -252,12 +257,16 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     }
     *CONTROL.lock().unwrap() = Some(stream);
 
-    let rep = Reporter {
+    let mut rep = Reporter {
         api: &r.api,
         item: &r.item_id,
         source: &r.media_source_id,
-        session: api::rand_hex(16),
+        session: q.session.clone(),
+        transcoding: q.bitrate > 0,
     };
+    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-info", source_bitrate.to_string(),
+        q.bitrate.to_string(), audio_list(&streams, q.audio).to_string()]}));
+    let mut first_load = true;
 
     let mut pos = r.start;
     let mut dur = 0.0f64;
@@ -320,8 +329,64 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                 match msg.get("event").and_then(Value::as_str) {
                     Some("file-loaded") => {
                         loaded = true;
+                        load_error = None;
                         rep.start(pos);
                         last_report = Instant::now();
+                        if q.bitrate > 0 {
+                            // a transcode carries one audio track and no subtitles: add text subtitles
+                            for st in streams.iter().filter(|s| s.kind == "Subtitle" && s.is_text_subtitle_stream == Some(true)) {
+                                if let Some(i) = st.index {
+                                    let title = st.display_title.clone().unwrap_or_default();
+                                    let lang = st.language.clone().unwrap_or_default();
+                                    let url = r.api.subtitle_url(&r.item_id, &r.media_source_id, i);
+                                    let _ = send(&mut w, json!({"command": ["sub-add", url, "auto", title, lang]}));
+                                }
+                            }
+                        }
+                        if first_load && r.settings.show_stats {
+                            let _ = send(&mut w, json!({"command": ["script-binding", "stats/display-stats-toggle"]}));
+                        }
+                        first_load = false;
+                    }
+                    Some("client-message") => {
+                        let args: Vec<String> = msg["args"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+                        let mut changed = false;
+                        match args.first().map(String::as_str) {
+                            Some("jellyxr-quality") => {
+                                if let Some(b) = args.get(1).and_then(|v| v.parse::<u64>().ok()) {
+                                    let b = if source_bitrate > 0 && b >= source_bitrate { 0 } else { b };
+                                    changed = b != q.bitrate;
+                                    q.bitrate = b;
+                                }
+                            }
+                            Some("jellyxr-audio") => {
+                                if let Some(i) = args.get(1).and_then(|v| v.parse::<i64>().ok()) {
+                                    changed = Some(i) != q.audio && q.bitrate > 0;
+                                    q.audio = Some(i);
+                                }
+                            }
+                            _ => {}
+                        }
+                        if changed && loaded {
+                            // reopen at the current position with the new stream
+                            rep.stopped(pos);
+                            if rep.transcoding {
+                                let (api, old) = (r.api.clone(), rep.session.clone());
+                                std::thread::spawn(move || api.stop_transcode(&old));
+                            }
+                            q.session = api::rand_hex(16);
+                            rep.session = q.session.clone();
+                            rep.transcoding = q.bitrate > 0;
+                            loaded = false;
+                            let _ = send(&mut w, json!({"command": ["set_property", "start", format!("{pos:.3}")]}));
+                            let _ = send(&mut w, json!({"command": ["loadfile", q.url(r), "replace"]}));
+                            let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-info",
+                                source_bitrate.to_string(), q.bitrate.to_string(),
+                                audio_list(&streams, q.audio).to_string()]}));
+                        }
                     }
                     Some("property-change") if msg["name"] == "pause" => {
                         let p = msg["data"].as_bool().unwrap_or(false);
@@ -354,6 +419,9 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         }
     }
     *CONTROL.lock().unwrap() = None;
+    if rep.transcoding {
+        r.api.stop_transcode(&rep.session);
+    }
 
     if loaded {
         let final_pos = if eof && dur > 0.0 { dur } else { pos };
@@ -369,6 +437,49 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let _ = std::fs::remove_file(&sock);
     match (loaded, load_error) {
         (false, Some(e)) => Err(format!("mpv could not open the video: {e}")),
+        (true, Some(e)) => Err(format!("The video stopped: {e}")),
         _ => Ok(()),
     }
+}
+
+/// The stream being played: original file, or a server transcode.
+struct Quality {
+    /// 0 = original file (direct play), else the maximum bitrate.
+    bitrate: u64,
+    /// Jellyfin index of the audio stream to transcode.
+    audio: Option<i64>,
+    session: String,
+}
+
+impl Quality {
+    fn url(&self, r: &PlayRequest) -> String {
+        if self.bitrate == 0 {
+            return r.api.stream_url(&r.item_id, &r.media_source_id);
+        }
+        let mut u = r.api.transcode_url(
+            &r.item_id,
+            &r.media_source_id,
+            &self.session,
+            self.bitrate,
+            settings::max_height_for(self.bitrate),
+        );
+        if let Some(a) = self.audio {
+            u.push_str(&format!("&AudioStreamIndex={a}"));
+        }
+        u
+    }
+}
+
+/// Server-side audio streams for the overlay's list while transcoding.
+fn audio_list(streams: &[MediaStream], current: Option<i64>) -> Value {
+    let list: Vec<Value> = streams
+        .iter()
+        .filter(|s| s.kind == "Audio")
+        .filter_map(|s| {
+            let i = s.index?;
+            let label = s.display_title.clone().unwrap_or_else(|| format!("Track {i}"));
+            Some(json!({"index": i, "label": label, "selected": Some(i) == current}))
+        })
+        .collect();
+    json!(list)
 }

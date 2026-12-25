@@ -108,6 +108,38 @@ pub struct UserData {
 pub struct MediaSource {
     #[serde(deserialize_with = "null_default")]
     pub id: String,
+    pub bitrate: Option<u64>,
+    pub media_streams: Option<Vec<MediaStream>>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct MediaStream {
+    #[serde(rename = "Type", deserialize_with = "null_default")]
+    pub kind: String,
+    pub index: Option<i64>,
+    pub language: Option<String>,
+    pub display_title: Option<String>,
+    pub is_text_subtitle_stream: Option<bool>,
+    pub is_external: Option<bool>,
+    pub codec: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct User {
+    #[serde(deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "null_default")]
+    pub name: String,
+    pub primary_image_tag: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct ServerInfo {
+    pub server_name: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -227,6 +259,10 @@ impl Item {
             _ => "Episode".into(),
         })
     }
+    pub fn media_source(&self) -> Option<&MediaSource> {
+        self.media_sources.as_ref().and_then(|v| v.first())
+    }
+
     pub fn media_source_id(&self) -> String {
         self.media_sources
             .as_ref()
@@ -475,6 +511,59 @@ impl Api {
 
     pub fn item(&self, id: &str) -> Res<Item> {
         self.get_json(&format!("/Items/{}?userId={}", url_encode(id), self.user_id))
+    }
+
+    pub fn me(&self) -> Res<User> {
+        self.get_json("/Users/Me")
+    }
+
+    pub fn server_info(&self) -> Res<ServerInfo> {
+        self.get_json("/System/Info/Public")
+    }
+
+    pub fn user_image_url(&self, tag: &str, size: i32) -> String {
+        format!(
+            "{}/Users/{}/Images/Primary?maxWidth={size}&maxHeight={size}&quality=90&format=Jpg&tag={}",
+            self.server,
+            self.user_id,
+            url_encode(tag)
+        )
+    }
+
+    /// HLS transcode at a maximum bitrate (Jellyfin converts on the fly).
+    pub fn transcode_url(&self, id: &str, media_source: &str, session: &str, bitrate: u64, max_height: u32) -> String {
+        let audio = 384_000u64.min(bitrate / 8);
+        let video = bitrate.saturating_sub(audio).max(200_000);
+        format!(
+            "{}/Videos/{}/master.m3u8?DeviceId={}&MediaSourceId={}&PlaySessionId={}\
+&VideoCodec=h264&AudioCodec=aac,ac3,eac3&TranscodingMaxAudioChannels=6&MaxAudioChannels=6\
+&VideoBitrate={video}&AudioBitrate={audio}&MaxStreamingBitrate={bitrate}&MaxHeight={max_height}\
+&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=True&SubtitleMethod=External",
+            self.server,
+            url_encode(id),
+            device_id(),
+            url_encode(media_source),
+            url_encode(session)
+        )
+    }
+
+    /// External text subtitle as SRT (used with transcoded streams).
+    pub fn subtitle_url(&self, id: &str, media_source: &str, index: i64) -> String {
+        format!(
+            "{}/Videos/{}/{}/Subtitles/{index}/0/Stream.srt",
+            self.server,
+            url_encode(id),
+            url_encode(media_source)
+        )
+    }
+
+    /// Ask the server to stop a running transcode.
+    pub fn stop_transcode(&self, session: &str) {
+        let _ = self.delete(&format!(
+            "/Videos/ActiveEncodings?deviceId={}&playSessionId={}",
+            device_id(),
+            url_encode(session)
+        ));
     }
 
     pub fn set_played(&self, id: &str, played: bool) -> Res<()> {

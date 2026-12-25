@@ -4,6 +4,16 @@
 -- with the mouse / VR laser pointer only. Replaces mpv's OSC.
 
 local mp = require "mp"
+local utils = require "mp.utils"
+
+local SCALE = tonumber(mp.get_opt("jellyxr-scale")) or 1.0
+-- streaming qualities (bit/s, label); 0 = original file
+local QUALITIES = {
+    { 0, "Original" }, { 20000000, "20 Mbps · 1080p" }, { 10000000, "10 Mbps · 1080p" },
+    { 6000000, "6 Mbps · 1080p" }, { 4000000, "4 Mbps · 720p" }, { 2000000, "2 Mbps · 720p" },
+    { 1000000, "1 Mbps · 480p" },
+}
+local info = { source = 0, bitrate = tonumber(mp.get_opt("jellyxr-bitrate")) or 0, audio = {} }
 
 local ov = mp.create_osd_overlay("ass-events")
 local HIDE_AFTER = 3.0
@@ -17,7 +27,7 @@ local st = {
     dragging = false,
     drag_frac = nil,
     mx = -1, my = -1, hover = false,
-    menu = nil, -- nil | "audio" | "sub"
+    menu = nil, -- nil | "audio" | "sub" | "quality"
 }
 local hit = {}
 
@@ -153,8 +163,29 @@ local function channels(c)
     return c .. " ch"
 end
 
+local function mbps(b) return string.format(b >= 10000000 and "%.0f Mbps" or "%.1f Mbps", b / 1e6) end
+
 local function track_items(kind)
     local items = {}
+    if kind == "quality" then
+        for _, q in ipairs(QUALITIES) do
+            if q[1] == 0 or info.source == 0 or q[1] < info.source then
+                local label = q[2]
+                if q[1] == 0 and info.source > 0 then label = "Original · " .. mbps(info.source) end
+                items[#items + 1] = { id = q[1], label = label, selected = q[1] == info.bitrate }
+            end
+        end
+        return items
+    end
+    if kind == "audio" and info.bitrate > 0 and #info.audio > 1 then
+        -- transcoding: the server sends one audio track; offer the file's tracks instead
+        for _, a in ipairs(info.audio) do
+            local label = a.label
+            if #label > 48 then label = label:sub(1, 46) .. "…" end
+            items[#items + 1] = { id = a.index, label = label, selected = a.selected, server = true }
+        end
+        return items
+    end
     if kind == "sub" then items[1] = { id = "no", label = "Off" } end
     for _, t in ipairs(mp.get_property_native("track-list") or {}) do
         if t.type == kind then
@@ -223,6 +254,17 @@ local function icon_audio(ev, cx, cy, s, c)
     ev[#ev + 1] = fill(arc(x + 6 * s, cy, 17 * s, 14.2 * s, -0.8, 0.8), c)
 end
 
+local function icon_quality(ev, cx, cy, s, c)
+    -- gear: thick ring plus 8 teeth, open centre
+    ev[#ev + 1] = fill(arc(cx, cy, 13 * s, 6.5 * s, 0, 2 * math.pi), c)
+    for i = 0, 7 do
+        local a = i * math.pi / 4
+        local ca, sa = math.cos(a), math.sin(a)
+        local function pt(r, t) return { cx + r * ca - t * sa, cy + r * sa + t * ca } end
+        ev[#ev + 1] = fill(poly({ pt(11 * s, -3.6 * s), pt(18 * s, -2.8 * s), pt(18 * s, 2.8 * s), pt(11 * s, 3.6 * s) }), c)
+    end
+end
+
 local function icon_back(ev, x, cy, s, c)
     ev[#ev + 1] = fill(poly({ { x + 10 * s, cy - 11 * s }, { x + 13.5 * s, cy - 7.5 * s }, { x + 6 * s, cy },
         { x + 13.5 * s, cy + 7.5 * s }, { x + 10 * s, cy + 11 * s }, { x - 1 * s, cy } }), c)
@@ -241,7 +283,7 @@ local function render()
         return
     end
 
-    local S = math.max(0.7, math.min(2.2, h / 760))
+    local S = math.max(0.25, math.min(4, h / 760 * SCALE))
     local pad = 32 * S
     local ev = {}
     local pos = mp.get_property_number("time-pos")
@@ -308,6 +350,11 @@ local function render()
     button("fwd", mid + 120 * S, cy, 34 * S, function(o) icon_skip(ev, mid + 120 * S, cy, S, white, "30", 1) end)
     local ax = w - pad - 26 * S
     local sx = ax - 84 * S
+    local qx = sx - 84 * S
+    button("quality", qx, cy, 30 * S, function(o) icon_quality(ev, qx, cy, S, white) end)
+    if info.bitrate > 0 then
+        ev[#ev + 1] = text(qx, cy + 34 * S, 8, 13 * S, ACCENT, true, mbps(info.bitrate):gsub(" Mbps", "M"))
+    end
     button("sub", sx, cy, 30 * S, function(o) icon_subs(ev, sx, cy, S, white) end)
     button("audio", ax, cy, 30 * S, function(o) icon_audio(ev, ax, cy, S, white) end)
     hit.top = ty - 30 * S
@@ -324,10 +371,10 @@ local function render()
         local my0 = my1 - heading - row * #items - 12 * S
         ev[#ev + 1] = fill(rrect(mx0, my0, mx1, my1, 18 * S), "#101418", 0.88)
         ev[#ev + 1] = text(mx0 + 24 * S, my0 + heading / 2 + 6 * S, 4, 18 * S, white,
-            true, st.menu == "audio" and "AUDIO" or "SUBTITLES", 0.6)
+            true, ({ audio = "AUDIO", sub = "SUBTITLES", quality = "QUALITY" })[st.menu], 0.6)
         local y = my0 + heading
         for _, it in ipairs(items) do
-            local r = { id = "pick", track = it.id, x0 = mx0 + 8 * S, y0 = y, x1 = mx1 - 8 * S, y1 = y + row }
+            local r = { id = "pick", track = it.id, server = it.server, x0 = mx0 + 8 * S, y0 = y, x1 = mx1 - 8 * S, y1 = y + row }
             if hovered(r) then ev[#ev + 1] = fill(rrect(r.x0, r.y0, r.x1, r.y1, 12 * S), white, 0.12) end
             if it.selected then
                 local kx, ky = r.x0 + 22 * S, y + row / 2
@@ -369,6 +416,7 @@ local actions = {
     play = function() mp.commandv("cycle", "pause") end,
     sub = function() st.menu = (st.menu ~= "sub") and "sub" or nil end,
     audio = function() st.menu = (st.menu ~= "audio") and "audio" or nil end,
+    quality = function() st.menu = (st.menu ~= "quality") and "quality" or nil end,
     exit = function() mp.commandv("quit") end,
 }
 
@@ -393,7 +441,15 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
         if st.menu then
             for _, r in ipairs(hit.menu or {}) do
                 if inside(r, x, y) then
-                    mp.set_property(st.menu == "audio" and "aid" or "sid", tostring(r.track))
+                    if st.menu == "quality" then
+                        info.bitrate = r.track
+                        mp.commandv("script-message", "jellyxr-quality", tostring(r.track))
+                    elseif r.server then
+                        for _, a in ipairs(info.audio) do a.selected = a.index == r.track end
+                        mp.commandv("script-message", "jellyxr-audio", tostring(r.track))
+                    else
+                        mp.set_property(st.menu == "audio" and "aid" or "sid", tostring(r.track))
+                    end
                     st.menu = nil
                     show()
                     mp.add_timeout(0.15, render)
@@ -403,7 +459,9 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
             if not inside(hit.menu_box, x, y) then
                 local on_toggle = false
                 for _, b in ipairs(hit.buttons) do
-                    if (b.id == "sub" or b.id == "audio") and inside(b, x, y) then on_toggle = true end
+                    if (b.id == "sub" or b.id == "audio" or b.id == "quality") and inside(b, x, y) then
+                        on_toggle = true
+                    end
                 end
                 if not on_toggle then
                     st.menu = nil; show(); render(); return
@@ -466,10 +524,18 @@ end)
 local function hold(secs, menu)
     show()
     st.hold_until = mp.get_time() + (tonumber(secs) or HIDE_AFTER)
-    if menu == "audio" or menu == "sub" then st.menu = menu end
+    if menu == "audio" or menu == "sub" or menu == "quality" then st.menu = menu end
     render()
 end
 mp.observe_property("pause", "bool", function() render() end)
 mp.observe_property("osd-dimensions", "native", function() render() end)
 mp.register_event("file-loaded", function() hold(HIDE_AFTER) end)
 mp.register_script_message("jellyxr-show", hold)
+
+-- From JellyXR: source bitrate, current bitrate, server audio streams (JSON).
+mp.register_script_message("jellyxr-info", function(source, bitrate, audio)
+    info.source = tonumber(source) or 0
+    info.bitrate = tonumber(bitrate) or 0
+    info.audio = (audio and utils.parse_json(audio)) or {}
+    render()
+end)
