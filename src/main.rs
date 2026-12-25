@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod images;
 mod player;
+mod videohost;
 
 use api::{Api, ApiError, Item};
 use gtk::prelude::*;
@@ -57,6 +58,7 @@ scale.seek highlight { background: #00a4dc; border-radius: 7px; }
 scale.seek slider { min-width: 36px; min-height: 36px; border-radius: 18px; background: #ffffff; margin: -12px; }
 button.stop { background: #b3261e; color: #ffffff; }
 button.stop:hover { background: #d23a30; }
+.video-page { background: #000000; }
 .qc-code { font-size: 80px; font-weight: 800; letter-spacing: 10px; color: #00a4dc; }
 "#;
 
@@ -183,6 +185,8 @@ struct Ui {
     api: RefCell<Option<Api>>,
     counter: Cell<u32>,
     playing: Cell<bool>,
+    /// Stack name of the embedded player page while a video plays.
+    player_page: RefCell<Option<String>>,
     status: player::Shared,
     np_rev: gtk::Revealer,
     np_title: gtk::Label,
@@ -309,6 +313,7 @@ impl Ui {
             api: RefCell::new(None),
             counter: Cell::new(0),
             playing: Cell::new(false),
+            player_page: RefCell::new(None),
             status: Default::default(),
             np_rev,
             np_title,
@@ -428,7 +433,23 @@ impl Ui {
         self.update_header();
     }
 
+    /// Leaving the player page stops playback; the page closes once mpv has exited.
+    fn stop_if_playing(&self) -> bool {
+        if self.playing.get() && self.player_page.borrow().is_some() {
+            player::command(serde_json::json!(["quit"]));
+            return true;
+        }
+        false
+    }
+
     fn back(&self) {
+        let on_player = {
+            let h = self.history.borrow();
+            h.last().map(|e| Some(&e.name) == self.player_page.borrow().as_ref()).unwrap_or(false)
+        };
+        if on_player && self.stop_if_playing() {
+            return;
+        }
         let (old, prev, focus) = {
             let mut h = self.history.borrow_mut();
             if h.len() <= 1 {
@@ -461,6 +482,9 @@ impl Ui {
     }
 
     fn go_home(&self) {
+        if self.stop_if_playing() {
+            return;
+        }
         while self.history.borrow().len() > 1 {
             self.back();
         }
@@ -569,6 +593,7 @@ impl Ui {
     }
 
     fn logout(self: &Rc<Self>) {
+        player::command(serde_json::json!(["quit"]));
         let api = self.api();
         std::thread::spawn(move || {
             let _ = api.logout();
@@ -1279,24 +1304,85 @@ impl Ui {
             return;
         }
         self.playing.set(true);
-        self.toast("Starting the player… the video opens in a new window. Controls are in the bar below.");
         let title = match (&it.series_name, it.ep_code()) {
             (Some(s), Some(c)) => format!("{s} {c} – {}", it.name),
             _ => it.name.clone(),
         };
-        let req = player::PlayRequest {
+        let mut req = player::PlayRequest {
             api: self.api(),
             item_id: it.id.clone(),
             media_source_id: it.media_source_id(),
             title,
             start,
             status: self.status.clone(),
+            embed: None,
         };
+        let embed = std::env::var("JELLYXR_EMBED").map(|v| v != "0").unwrap_or(true);
+        if embed {
+            // Player page: the video is drawn into an X11 child window over it.
+            let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            page.add_css_class("video-page");
+            page.set_vexpand(true);
+            page.set_hexpand(true);
+            let l = label("Loading video…", &["dim", "h2"]);
+            l.set_halign(gtk::Align::Center);
+            l.set_valign(gtk::Align::Center);
+            l.set_vexpand(true);
+            page.append(&l);
+            self.push(&page, &req.title, None);
+            *self.player_page.borrow_mut() = self.history.borrow().last().map(|e| e.name.clone());
+            let weak = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                // wait until the page has its final size
+                let mut host = None;
+                for _ in 0..40 {
+                    glib::timeout_future(std::time::Duration::from_millis(50)).await;
+                    if page.width() > 2 && page.is_mapped() {
+                        host = videohost::VideoHost::new(page.upcast_ref());
+                        break;
+                    }
+                }
+                let Some(ui) = weak.upgrade() else { return };
+                match host {
+                    Some(h) => {
+                        req.embed = Some(h.xid);
+                        ui.start_player(req, Some((h, page)));
+                    }
+                    None => {
+                        // not on X11 (or no X display): fall back to a separate mpv window
+                        let name = ui.player_page.borrow_mut().take();
+                        if name.is_some() {
+                            ui.back();
+                        }
+                        ui.start_player(req, None);
+                    }
+                }
+            });
+        } else {
+            self.start_player(req, None);
+        }
+    }
+
+    fn start_player(self: &Rc<Self>, req: player::PlayRequest, host: Option<(videohost::VideoHost, gtk::Box)>) {
+        let embedded = host.is_some();
+        if let Some((mut h, page)) = host {
+            // keep the child window over the page when the window is resized
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local(std::time::Duration::from_millis(250), move || match weak.upgrade() {
+                Some(u) if u.playing.get() => {
+                    h.sync(page.upcast_ref());
+                    glib::ControlFlow::Continue
+                }
+                _ => glib::ControlFlow::Break, // drops the VideoHost: child window destroyed
+            });
+        } else {
+            self.toast("Starting the player… the video opens in a new window. Controls are in the bar below.");
+        }
         self.np_title.set_text(&req.title);
         self.np_time.set_text("Loading…");
         self.np_scale.set_range(0.0, 1.0);
         self.np_scale.set_value(0.0);
-        self.np_rev.set_reveal_child(true);
+        self.np_rev.set_reveal_child(!embedded);
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(std::time::Duration::from_millis(500), move || match weak.upgrade() {
             Some(u) if u.playing.get() => {
@@ -1311,6 +1397,13 @@ impl Ui {
             let Some(ui) = weak.upgrade() else { return };
             ui.playing.set(false);
             ui.np_rev.set_reveal_child(false);
+            let page = ui.player_page.borrow_mut().take();
+            if let Some(name) = page {
+                let on_top = ui.history.borrow().last().map(|e| e.name == name).unwrap_or(false);
+                if on_top {
+                    ui.back();
+                }
+            }
             match r {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => ui.toast(&e),

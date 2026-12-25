@@ -1,0 +1,83 @@
+# JellyXR
+
+A small, lightweight [Jellyfin](https://jellyfin.org) client for VR desktops, built
+for the Steam Frame (SteamOS, ARM64, gamescope). It uses plain **GTK4** widgets
+(Rust + gtk4-rs). There is **no web engine** (no Chromium, Electron or QtWebEngine),
+and playback uses **mpv** as a hidden engine.
+
+- About **50 MB PSS / 80 MB RSS** while idle on the home screen with posters loaded
+  (measured on the Steam Frame, see *Memory* below).
+- Big, dark, laser-pointer-friendly UI. Everything works without a keyboard.
+
+## Features
+
+- Sign in with username/password or **Quick Connect** (no typing in VR).
+- Home: Continue Watching, Next Up, Libraries.
+- Library grid with posters. Only visible tiles are created, and posters are cached
+  on disk in `~/.cache/jellyxr/images`.
+- Series → seasons → episodes, and a details page with Resume / Play from start /
+  Mark watched.
+- **Video plays inside the JellyXR window.** A JellyXR-style control bar sits over the
+  video: seek bar, −10 s / +30 s, Play/Pause, subtitle and audio track, Stop.
+  Click the picture to hide or show the bar, which hides itself after 3 s.
+- Watch progress is reported to Jellyfin (start, every 10 s, pause/unpause, stop),
+  and items are marked played at the end, so Continue Watching stays in sync.
+- Back: the **◀ Back** button, Escape, Alt+Left, BackSpace or the mouse back button.
+
+## Requirements
+
+- GTK 4.12+ development files, gcc, pkg-config, Rust (`rustup`, user install is fine).
+- mpv from Flathub: `flatpak install --user flathub io.mpv.Mpv`
+
+## Build and install (user-level, no root)
+
+```sh
+./install.sh
+```
+
+This builds `cargo build --release` and installs:
+
+- `~/.local/bin/jellyxr`
+- `~/.local/share/applications/jellyxr.desktop` (`StartupWMClass=io.github.jellyxr`)
+- icons in `~/.local/share/icons/hicolor/`
+
+## Privacy and security
+
+- `~/.config/jellyxr/config.json` (mode `0600`, directory `0700`) stores **only** the
+  server URL, user ID and access token. The password is never stored or logged.
+- The token is sent in the `Authorization` header and never appears in URLs. mpv is
+  started idle, and the token is handed to it over its private IPC socket
+  (`$XDG_RUNTIME_DIR/app/io.mpv.Mpv/`), so it never shows up on a command line (`ps`).
+
+## How playback works
+
+JellyXR creates a plain X11 child window inside its own window and starts
+`flatpak run io.mpv.Mpv --wid=<that window>`. GTK4 itself cannot embed other windows,
+but X11 can. mpv decodes and draws the video there. Its own on-screen controller is
+off, and `data/jellyxr-bar.lua` draws JellyXR's control bar instead. JellyXR talks to
+mpv over JSON IPC for position, pause and stop.
+
+Defaults for this hardware (Adreno 750, no VA-API):
+`--hwdec=no --vo=gpu --gpu-api=opengl --gpu-context=x11egl`, plus
+`DISABLE_GAMESCOPE_WSI=1` for the embedded case. Otherwise gamescope's Vulkan layer
+sends the frames past X11, and the embedded window stays empty.
+
+Environment overrides:
+
+| Variable | Effect |
+|---|---|
+| `JELLYXR_MPV_ARGS="--vo=… …"` | replace the video output options |
+| `JELLYXR_EMBED=0` | use a separate mpv window (with an in-app control bar) |
+| `GSK_RENDERER=gl` | use GTK's GPU renderer instead of the software one |
+
+## Memory
+
+GTK's GPU renderers cost a lot on this GPU: Vulkan 217 MB RSS, GL 156 MB. JellyXR uses
+the software (cairo) renderer and `GDK_DISABLE=gl,vulkan`, so the GPU drivers are never
+loaded, and it limits glibc to 2 malloc arenas. This mostly-static UI doesn't need GPU
+drawing. During playback, mpv is a separate process that uses about 375 MB RSS for 1080p
+H.264, including its 96 MB read-ahead cache.
+
+## License
+
+MIT

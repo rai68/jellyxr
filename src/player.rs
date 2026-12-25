@@ -49,7 +49,12 @@ pub struct PlayRequest {
     pub title: String,
     pub start: f64,
     pub status: Shared,
+    /// X11 window to draw into (embedded in JellyXR); None = separate mpv window.
+    pub embed: Option<u64>,
 }
+
+/// JellyXR's own control bar, drawn by mpv over the video when embedded.
+const BAR_LUA: &str = include_str!("../data/jellyxr-bar.lua");
 
 /// Video output options. Override with JELLYXR_MPV_ARGS="--opt1 --opt2".
 fn mpv_args() -> Vec<String> {
@@ -175,18 +180,36 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let sock = dir.join(format!("jellyxr-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
 
-    let mut child = Command::new("flatpak")
-        .args(["run", MPV_APP])
+    let mut cmd = Command::new("flatpak");
+    cmd.arg("run");
+    if r.embed.is_some() {
+        // gamescope's Vulkan WSI layer would send the frames past X11, so a
+        // child window inside JellyXR would stay empty.
+        cmd.arg("--env=DISABLE_GAMESCOPE_WSI=1");
+    }
+    cmd.arg(MPV_APP)
         .args(mpv_args())
         .arg(format!("--input-ipc-server={}", sock.display()))
         .arg("--idle=once")
         .arg("--force-window=yes")
-        .arg("--keep-open=no")
-        .arg("--border=no")
-        .arg(format!("--x11-name={PLAYER_WM_NAME}"))
-        .arg(format!("--script-opts={OSC_OPTS}"))
-        .arg("--osd-font-size=44")
-        .arg(format!("--title={} — JellyXR", r.title.replace('\n', " ")))
+        .arg("--keep-open=no");
+    if let Some(wid) = r.embed {
+        let script = dir.join("jellyxr-bar.lua");
+        std::fs::write(&script, BAR_LUA).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+        cmd.arg(format!("--wid={wid}"))
+            .arg("--osc=no")
+            .arg("--osd-bar=no")
+            .arg("--osd-font-size=40")
+            .arg("--cursor-autohide=no")
+            .arg(format!("--script={}", script.display()));
+    } else {
+        cmd.arg("--border=no")
+            .arg(format!("--x11-name={PLAYER_WM_NAME}"))
+            .arg(format!("--script-opts={OSC_OPTS}"))
+            .arg("--osd-font-size=44")
+            .arg(format!("--title={} — JellyXR", r.title.replace('\n', " ")));
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start mpv (flatpak run {MPV_APP}): {e}"))?;
@@ -238,7 +261,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut paused = false;
     let mut loaded = false;
     let mut eof = false;
-    let mut icon_done = false;
+    let mut icon_done = r.embed.is_some();
     let mut load_error: Option<String> = None;
     let mut last_poll = Instant::now() - Duration::from_secs(5);
     let mut last_report = Instant::now();
