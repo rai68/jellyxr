@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 struct Job {
-    url: String,
+    /// Candidate URLs, tried in order.
+    urls: Vec<String>,
     path: PathBuf,
     tx: async_channel::Sender<Option<gdk::Texture>>,
 }
@@ -44,28 +45,35 @@ fn dir() -> PathBuf {
     crate::config::cache_dir().join("images")
 }
 
+fn download(agent: &ureq::Agent, url: &str) -> Option<(Vec<u8>, gdk::Texture)> {
+    let mut r = agent.get(url).header("Accept", "image/jpeg,image/png").call().ok()?;
+    if r.status().as_u16() != 200 {
+        return None;
+    }
+    let bytes = r.body_mut().with_config().limit(16 << 20).read_to_vec().ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let tex = gdk::Texture::from_bytes(&gtk::glib::Bytes::from(&bytes[..])).ok()?;
+    Some((bytes, tex))
+}
+
 fn fetch(agent: &ureq::Agent, job: &Job) -> Option<gdk::Texture> {
-    if !job.path.exists() {
-        let mut r = agent
-            .get(&job.url)
-            .header("Accept", "image/jpeg,image/png")
-            .call()
-            .ok()?;
-        if r.status().as_u16() != 200 {
-            return None;
-        }
-        let bytes = r.body_mut().with_config().limit(16 << 20).read_to_vec().ok()?;
-        let tmp = job.path.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).ok()?;
-        std::fs::rename(&tmp, &job.path).ok()?;
+    if let Ok(t) = gdk::Texture::from_filename(&job.path) {
+        return Some(t);
     }
-    match gdk::Texture::from_filename(&job.path) {
-        Ok(t) => Some(t),
-        Err(_) => {
-            let _ = std::fs::remove_file(&job.path);
-            None
+    // Some servers occasionally cache an empty 200 reply for a resized image;
+    // a slightly different size is a different server cache entry.
+    for url in &job.urls {
+        if let Some((bytes, tex)) = download(agent, url) {
+            let tmp = job.path.with_extension(format!("tmp{}", std::process::id()));
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &job.path);
+            }
+            return Some(tex);
         }
     }
+    None
 }
 
 pub async fn load(api: &Api, spec: &ImgSpec, w: i32, h: i32) -> Option<gdk::Texture> {
@@ -75,11 +83,8 @@ pub async fn load(api: &Api, spec: &ImgSpec, w: i32, h: i32) -> Option<gdk::Text
         spec.kind,
         safe(&spec.tag)
     ));
+    let urls = (0..3).map(|d| api.image_url(spec, w + d, h + d)).collect();
     let (tx, rx) = async_channel::bounded(1);
-    pool()
-        .lock()
-        .unwrap()
-        .send(Job { url: api.image_url(spec, w, h), path, tx })
-        .ok()?;
+    pool().lock().unwrap().send(Job { urls, path, tx }).ok()?;
     rx.recv().await.ok().flatten()
 }
