@@ -17,8 +17,9 @@ and playback uses **mpv** as a hidden engine.
   on disk in `~/.cache/jellyxr/images`.
 - Series → seasons → episodes, and a details page with Resume / Play from start /
   Mark watched.
-- **Video plays inside the JellyXR window.** A JellyXR-style control bar sits over the
-  video: seek bar, −10 s / +30 s, Play/Pause, subtitle and audio track, Stop.
+- **Video plays inside the JellyXR window**, with flat, translucent controls over the
+  video (gradients fading into the picture): seek bar with buffered range,
+  ↺10 / play-pause / 30↻, and subtitle and audio icons that open a track list.
   A slim top bar shows only Back and the title. Both bars disappear when the
   pointer leaves the window or rests for 3 s, leaving just the picture. The window
   takes the video's shape while playing, so there are no extra black bars.

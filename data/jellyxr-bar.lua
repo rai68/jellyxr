@@ -1,27 +1,36 @@
--- JellyXR control bar for mpv.
--- Drawn over the bottom of the video in JellyXR's style and operated with the
--- mouse / VR laser pointer only (no keyboard needed). Replaces mpv's OSC.
+-- JellyXR player overlay for mpv.
+-- Flat, translucent controls drawn over the video (top: Back + title, bottom:
+-- seek bar, rewind / play-pause / forward, subtitle and audio pickers), operated
+-- with the mouse / VR laser pointer only. Replaces mpv's OSC.
 
 local mp = require "mp"
 
 local ov = mp.create_osd_overlay("ass-events")
 local HIDE_AFTER = 3.0
 local FONT = "Adwaita Sans"
+local ACCENT = "#00A4DC"
 
 local st = {
     visible = true,
     last_move = mp.get_time(),
+    hold_until = 0,
     dragging = false,
     drag_frac = nil,
     mx = -1, my = -1, hover = false,
-    hold_until = 0,
+    menu = nil, -- nil | "audio" | "sub"
 }
-local hit = { buttons = {}, seek = nil, top = math.huge, head = -1 }
+local hit = {}
 
 -- ---------- helpers ----------
 
+local function n(x) return math.floor(x + 0.5) end
+
 local function col(hex) -- "#RRGGBB" -> ASS "&HBBGGRR&"
     return "&H" .. hex:sub(6, 7) .. hex:sub(4, 5) .. hex:sub(2, 3) .. "&"
+end
+
+local function alpha(opacity) -- 0..1 -> ASS alpha "&HAA&" (00 = opaque)
+    return string.format("&H%02X&", n(255 * (1 - math.max(0, math.min(1, opacity)))))
 end
 
 local function fmt(t)
@@ -43,152 +52,295 @@ local function rrect(x0, y0, x1, y1, r)
     return string.format(
         "m %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d " ..
         "l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d",
-        x0 + r, y0, x1 - r, y0, x1 - k, y0, x1, y0 + k, x1, y0 + r,
-        x1, y1 - r, x1, y1 - k, x1 - k, y1, x1 - r, y1,
-        x0 + r, y1, x0 + k, y1, x0, y1 - k, x0, y1 - r,
-        x0, y0 + r, x0, y0 + k, x0 + k, y0, x0 + r, y0)
+        n(x0 + r), n(y0), n(x1 - r), n(y0), n(x1 - k), n(y0), n(x1), n(y0 + k), n(x1), n(y0 + r),
+        n(x1), n(y1 - r), n(x1), n(y1 - k), n(x1 - k), n(y1), n(x1 - r), n(y1),
+        n(x0 + r), n(y1), n(x0 + k), n(y1), n(x0), n(y1 - k), n(x0), n(y1 - r),
+        n(x0), n(y0 + r), n(x0), n(y0 + k), n(x0 + k), n(y0), n(x0 + r), n(y0))
 end
 
-local function shape(path, color, alpha)
-    return string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a&H%s&\\p1}%s{\\p0}",
-        col(color), alpha or "00", path)
+local function circle(cx, cy, r) return rrect(cx - r, cy - r, cx + r, cy + r, r) end
+
+local function poly(pts)
+    local s = string.format("m %d %d", n(pts[1][1]), n(pts[1][2]))
+    for i = 2, #pts do s = s .. string.format(" l %d %d", n(pts[i][1]), n(pts[i][2])) end
+    return s
 end
 
-local function text(x, y, an, size, color, bold, s)
-    return string.format("{\\an%d\\pos(%d,%d)\\fn%s\\fs%d\\b%d\\bord0\\shad0\\1c%s\\1a&H00&}%s",
-        an, x, y, FONT, size, bold and 1 or 0, col(color), s)
+-- filled ring segment from angle a0 to a1 (radians, screen coordinates)
+local function arc(cx, cy, r_out, r_in, a0, a1)
+    local pts, steps = {}, 24
+    for i = 0, steps do
+        local a = a0 + (a1 - a0) * i / steps
+        pts[#pts + 1] = { cx + r_out * math.cos(a), cy + r_out * math.sin(a) }
+    end
+    for i = steps, 0, -1 do
+        local a = a0 + (a1 - a0) * i / steps
+        pts[#pts + 1] = { cx + r_in * math.cos(a), cy + r_in * math.sin(a) }
+    end
+    return poly(pts)
+end
+
+local function fill(path, color, opacity)
+    return string.format("{\\an7\\pos(0,0)\\bord0\\shad0\\1c%s\\1a%s\\p1}%s{\\p0}",
+        col(color), alpha(opacity or 1), path)
+end
+
+local function outline(path, color, width, opacity)
+    return string.format("{\\an7\\pos(0,0)\\bord%.1f\\shad0\\1a&HFF&\\3c%s\\3a%s\\p1}%s{\\p0}",
+        width, col(color), alpha(opacity or 1), path)
+end
+
+local function text(x, y, an, size, color, bold, s, opacity)
+    return string.format("{\\an%d\\pos(%d,%d)\\fn%s\\fs%d\\b%d\\bord0\\shad0\\1c%s\\1a%s}%s",
+        an, n(x), n(y), FONT, n(size), bold and 1 or 0, col(color), alpha(opacity or 1), s)
 end
 
 local function inside(r, x, y)
     return r and x >= r.x0 and x <= r.x1 and y >= r.y0 and y <= r.y1
 end
 
-local function track_label(kind)
-    local t = mp.get_property_native("current-tracks/" .. kind)
-    if not t then return "Off" end
-    local s = t.lang or t.title or ("#" .. tostring(t.id or "?"))
-    if #s > 12 then s = s:sub(1, 12) end
-    return s:upper()
+local function hovered(r) return st.hover and inside(r, st.mx, st.my) end
+
+-- vertical gradient: opacity goes from o0 at y0 to o1 at y1
+local function gradient(ev, w, y0, y1, o0, o1)
+    -- bands share exact integer edges, so there are no overlapping (darker) lines
+    local steps = 48
+    for i = 0, steps - 1 do
+        local a, b = n(y0 + (y1 - y0) * i / steps), n(y0 + (y1 - y0) * (i + 1) / steps)
+        if a ~= b then
+            local t = (i + 0.5) / steps
+            local o = o0 + (o1 - o0) * (t * t * (3 - 2 * t)) -- smoothstep
+            local lo, hi = math.min(a, b), math.max(a, b)
+            ev[#ev + 1] = fill(string.format("m 0 %d l %d %d l %d %d l 0 %d", lo, n(w), lo, n(w), hi, hi),
+                "#000000", o)
+        end
+    end
+end
+
+-- ---------- tracks ----------
+
+local LANG = {
+    eng = "English", spa = "Spanish", fre = "French", fra = "French", ger = "German", deu = "German",
+    ita = "Italian", por = "Portuguese", jpn = "Japanese", chi = "Chinese", zho = "Chinese",
+    kor = "Korean", rus = "Russian", dut = "Dutch", nld = "Dutch", swe = "Swedish", nor = "Norwegian",
+    dan = "Danish", fin = "Finnish", pol = "Polish", tur = "Turkish", ara = "Arabic", hin = "Hindi",
+    gre = "Greek", ell = "Greek", heb = "Hebrew", hun = "Hungarian", cze = "Czech", ces = "Czech",
+    tha = "Thai", vie = "Vietnamese", ind = "Indonesian", ukr = "Ukrainian", und = "Unknown",
+    en = "English", es = "Spanish", fr = "French", de = "German", it = "Italian", pt = "Portuguese",
+    ja = "Japanese", zh = "Chinese", ko = "Korean", ru = "Russian", nl = "Dutch", sv = "Swedish",
+    no = "Norwegian", nb = "Norwegian", da = "Danish", fi = "Finnish", pl = "Polish", tr = "Turkish",
+    ar = "Arabic", hi = "Hindi", el = "Greek", he = "Hebrew", hu = "Hungarian", cs = "Czech",
+    th = "Thai", vi = "Vietnamese", id = "Indonesian", uk = "Ukrainian",
+}
+
+local CODEC = {
+    eac3 = "Dolby Digital+", ac3 = "Dolby Digital", truehd = "Dolby TrueHD", dts = "DTS",
+    aac = "AAC", flac = "FLAC", opus = "Opus", mp3 = "MP3", vorbis = "Vorbis", pcm_s16le = "PCM",
+    subrip = "SRT", ass = "ASS", ssa = "SSA", webvtt = "WebVTT", mov_text = "Text",
+    hdmv_pgs_subtitle = "PGS", dvd_subtitle = "VobSub", dvb_subtitle = "DVB",
+}
+
+local function lang_name(code)
+    if not code or code == "" then return nil end
+    local base = code:lower():match("^([a-z]+)") or code
+    return LANG[base] or code
+end
+
+local function channels(c)
+    if not c then return nil end
+    if c == 1 then return "Mono" elseif c == 2 then return "Stereo" elseif c == 6 then return "5.1"
+    elseif c == 8 then return "7.1" end
+    return c .. " ch"
+end
+
+local function track_items(kind)
+    local items = {}
+    if kind == "sub" then items[1] = { id = "no", label = "Off" } end
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == kind then
+            local parts = {}
+            local lang = lang_name(t.lang)
+            if lang then parts[#parts + 1] = lang end
+            if t.title and t.title ~= "" and t.title ~= lang then parts[#parts + 1] = t.title end
+            if t.codec then parts[#parts + 1] = CODEC[t.codec] or t.codec:upper() end
+            if kind == "audio" then parts[#parts + 1] = channels(t["demux-channel-count"]) end
+            if t.forced then parts[#parts + 1] = "Forced" end
+            if t["hearing-impaired"] and not (t.title or ""):find("SDH") then parts[#parts + 1] = "SDH" end
+            if #parts == 0 then parts[1] = "Track " .. t.id end
+            local label = table.concat(parts, " · ")
+            if #label > 48 then label = label:sub(1, 46) .. "…" end
+            items[#items + 1] = { id = t.id, label = label, selected = t.selected }
+        end
+    end
+    if kind == "sub" then
+        local any = false
+        for i = 2, #items do any = any or items[i].selected end
+        items[1].selected = not any
+    end
+    return items
+end
+
+-- ---------- icons ----------
+
+local function icon_play(ev, cx, cy, s, c)
+    ev[#ev + 1] = fill(poly({ { cx - 11 * s, cy - 17 * s }, { cx + 17 * s, cy }, { cx - 11 * s, cy + 17 * s } }), c)
+end
+
+local function icon_pause(ev, cx, cy, s, c)
+    ev[#ev + 1] = fill(rrect(cx - 13 * s, cy - 17 * s, cx - 4 * s, cy + 17 * s, 2.5 * s), c)
+    ev[#ev + 1] = fill(rrect(cx + 4 * s, cy - 17 * s, cx + 13 * s, cy + 17 * s, 2.5 * s), c)
+end
+
+-- circular arrow with a number in it; dir = -1 rewind, +1 forward
+local function icon_skip(ev, cx, cy, s, c, label, dir)
+    local r, th = 19 * s, 3.2 * s
+    local top = -math.pi / 2
+    if dir < 0 then
+        ev[#ev + 1] = fill(arc(cx, cy, r + th / 2, r - th / 2, top + 0.35, top + 2 * math.pi - 0.35), c)
+        local ax, ay = cx + r * math.cos(top + 0.35), cy + r * math.sin(top + 0.35)
+        ev[#ev + 1] = fill(poly({ { ax - 9 * s, ay }, { ax + 2 * s, ay - 8 * s }, { ax + 2 * s, ay + 8 * s } }), c)
+    else
+        ev[#ev + 1] = fill(arc(cx, cy, r + th / 2, r - th / 2, top - 2 * math.pi + 0.35, top - 0.35), c)
+        local ax, ay = cx + r * math.cos(top - 0.35), cy + r * math.sin(top - 0.35)
+        ev[#ev + 1] = fill(poly({ { ax + 9 * s, ay }, { ax - 2 * s, ay - 8 * s }, { ax - 2 * s, ay + 8 * s } }), c)
+    end
+    ev[#ev + 1] = text(cx, cy + 1 * s, 5, 15 * s, c, true, label)
+end
+
+local function icon_subs(ev, cx, cy, s, c)
+    ev[#ev + 1] = outline(rrect(cx - 17 * s, cy - 13 * s, cx + 17 * s, cy + 13 * s, 5 * s), c, 2.6 * s)
+    ev[#ev + 1] = fill(rrect(cx - 10 * s, cy + 1 * s, cx + 3 * s, cy + 5 * s, 2 * s), c)
+    ev[#ev + 1] = fill(rrect(cx + 6 * s, cy + 1 * s, cx + 10 * s, cy + 5 * s, 2 * s), c)
+    ev[#ev + 1] = fill(rrect(cx - 10 * s, cy - 6 * s, cx - 6 * s, cy - 2 * s, 2 * s), c)
+    ev[#ev + 1] = fill(rrect(cx - 3 * s, cy - 6 * s, cx + 10 * s, cy - 2 * s, 2 * s), c)
+end
+
+local function icon_audio(ev, cx, cy, s, c)
+    local x = cx - 8 * s
+    ev[#ev + 1] = fill(poly({ { x - 10 * s, cy - 6 * s }, { x - 3 * s, cy - 6 * s }, { x + 6 * s, cy - 14 * s },
+        { x + 6 * s, cy + 14 * s }, { x - 3 * s, cy + 6 * s }, { x - 10 * s, cy + 6 * s } }), c)
+    ev[#ev + 1] = fill(arc(x + 6 * s, cy, 10 * s, 7.2 * s, -0.75, 0.75), c)
+    ev[#ev + 1] = fill(arc(x + 6 * s, cy, 17 * s, 14.2 * s, -0.8, 0.8), c)
+end
+
+local function icon_back(ev, x, cy, s, c)
+    ev[#ev + 1] = fill(poly({ { x + 10 * s, cy - 11 * s }, { x + 13.5 * s, cy - 7.5 * s }, { x + 6 * s, cy },
+        { x + 13.5 * s, cy + 7.5 * s }, { x + 10 * s, cy + 11 * s }, { x - 1 * s, cy } }), c)
 end
 
 -- ---------- drawing ----------
-
-local function icon(kind, cx, cy, s, color)
-    if kind == "pause" then
-        local w, h, g = 7 * s, 24 * s, 6 * s
-        return shape(rrect(cx - g / 2 - w, cy - h / 2, cx - g / 2, cy + h / 2, 2 * s), color) .. "\n" ..
-            shape(rrect(cx + g / 2, cy - h / 2, cx + g / 2 + w, cy + h / 2, 2 * s), color)
-    elseif kind == "play" then
-        local h = 24 * s
-        return shape(string.format("m %d %d l %d %d l %d %d", cx - 8 * s, cy - h / 2, cx + 12 * s, cy,
-            cx - 8 * s, cy + h / 2), color)
-    elseif kind == "stop" then
-        local h = 20 * s
-        return shape(rrect(cx - h / 2, cy - h / 2, cx + h / 2, cy + h / 2, 3 * s), color)
-    end
-    return ""
-end
 
 local function render()
     local w, h = mp.get_osd_size()
     if not w or w <= 0 or h <= 0 then return end
     ov.res_x, ov.res_y = w, h
+    hit = { buttons = {}, menu = {}, seek = nil, top = math.huge, head = -1 }
     if not st.visible then
-        hit = { buttons = {}, seek = nil, top = math.huge, head = -1 }
         ov.data = ""
         ov:update()
         return
     end
 
-    local S = math.max(0.7, math.min(2.0, h / 820))
-    local pad = math.floor(24 * S)
-    local btn_h = math.floor(64 * S)
-    local top = h - (pad + 34 * S + 56 * S + btn_h + pad)
+    local S = math.max(0.7, math.min(2.2, h / 760))
+    local pad = 32 * S
     local ev = {}
-
     local pos = mp.get_property_number("time-pos")
     local dur = mp.get_property_number("duration")
     local paused = mp.get_property_bool("pause")
     local title = mp.get_property("media-title") or ""
     if #title > 90 then title = title:sub(1, 88) .. "…" end
+    local white = "#FFFFFF"
 
-    -- background + accent line
-    ev[#ev + 1] = shape(string.format("m 0 %d l %d %d l %d %d l 0 %d", top, w, top, w, h, h), "#0F1216", "18")
-    ev[#ev + 1] = shape(string.format("m 0 %d l %d %d l %d %d l 0 %d", top, w, top, w, top + 3 * S, top + 3 * S),
-        "#00A4DC")
-
-    -- top bar: Back + title only
-    local hb_h = math.floor(16 * S) * 2 + btn_h
-    ev[#ev + 1] = shape(string.format("m 0 0 l %d 0 l %d %d l 0 %d", w, w, hb_h, hb_h), "#0F1216", "18")
-    local back = { id = "exit", x0 = pad, y0 = 16 * S, x1 = pad + 170 * S, y1 = 16 * S + btn_h }
-    local bhov = st.hover and inside(back, st.mx, st.my)
-    ev[#ev + 1] = shape(rrect(back.x0, back.y0, back.x1, back.y1, 16 * S), bhov and "#343C48" or "#262C35")
-    local bcy = (back.y0 + back.y1) / 2
-    ev[#ev + 1] = shape(string.format("m %d %d l %d %d l %d %d", back.x0 + 30 * S, bcy, back.x0 + 46 * S,
-        bcy - 11 * S, back.x0 + 46 * S, bcy + 11 * S), "#E8EAED")
-    ev[#ev + 1] = text(back.x0 + 60 * S, bcy, 4, math.floor(21 * S), "#E8EAED", true, "Back")
-    ev[#ev + 1] = text(back.x1 + 28 * S, bcy, 4, math.floor(24 * S), "#FFFFFF", true, esc(title))
-    hit.head = hb_h
-
-    -- time row
-    local ty = top + pad
-    ev[#ev + 1] = text(pad, ty, 7, math.floor(21 * S), "#E8EAED", true, dur and fmt(pos) or "Loading…")
-    if dur then
-        ev[#ev + 1] = text(w - pad, ty, 9, math.floor(21 * S), "#C9CED4", false, fmt(dur))
+    local function button(id, cx, cy, r, draw)
+        local b = { id = id, x0 = cx - r, y0 = cy - r, x1 = cx + r, y1 = cy + r }
+        local hov = hovered(b) or st.menu == id
+        if hov then ev[#ev + 1] = fill(circle(cx, cy, r), white, 0.16) end
+        draw(hov and 1 or 0.88)
+        hit.buttons[#hit.buttons + 1] = b
+        return b
     end
 
-    -- seek bar
-    local sy = top + pad + 34 * S + 28 * S
+    -- top: gradient, Back, title
+    local head_h = 150 * S
+    gradient(ev, w, 0, head_h, 0.62, 0)
+    local by = 52 * S
+    local back = { id = "exit", x0 = pad - 14 * S, y0 = by - 28 * S, x1 = pad + 118 * S, y1 = by + 28 * S }
+    local bh = hovered(back)
+    if bh then ev[#ev + 1] = fill(rrect(back.x0, back.y0, back.x1, back.y1, 28 * S), white, 0.16) end
+    icon_back(ev, pad, by, S, white)
+    ev[#ev + 1] = text(pad + 26 * S, by, 4, 23 * S, white, true, "Back", bh and 1 or 0.9)
+    hit.buttons[#hit.buttons + 1] = back
+    ev[#ev + 1] = text(back.x1 + 28 * S, by, 4, 25 * S, white, true, esc(title))
+    hit.head = by + 34 * S
+
+    -- bottom: gradient, times, seek bar, controls
+    local foot_h = 270 * S
+    gradient(ev, w, h, h - foot_h, 0.78, 0)
+    local cy = h - 62 * S          -- controls row
+    local sy = h - 136 * S         -- seek bar
+    local ty = sy - 30 * S         -- time labels
+    ev[#ev + 1] = text(pad, ty, 1, 21 * S, white, true, dur and fmt(pos) or "Loading…")
+    if dur then ev[#ev + 1] = text(w - pad, ty, 3, 21 * S, white, false, fmt(dur), 0.75) end
+
     local sx0, sx1 = pad, w - pad
-    local th = 14 * S
+    hit.seek = { x0 = sx0 - 12 * S, x1 = sx1 + 12 * S, y0 = sy - 22 * S, y1 = sy + 22 * S }
+    local seek_hot = st.dragging or hovered(hit.seek)
+    local th = (seek_hot and 8 or 5) * S
     local frac = 0
     if st.dragging and st.drag_frac then frac = st.drag_frac
     elseif dur and dur > 0 and pos then frac = math.max(0, math.min(1, pos / dur)) end
     local fx = sx0 + (sx1 - sx0) * frac
-    ev[#ev + 1] = shape(rrect(sx0, sy - th / 2, sx1, sy + th / 2, th / 2), "#2C333D")
-    if fx > sx0 + 2 then
-        ev[#ev + 1] = shape(rrect(sx0, sy - th / 2, fx, sy + th / 2, th / 2), "#00A4DC")
+    ev[#ev + 1] = fill(rrect(sx0, sy - th / 2, sx1, sy + th / 2, th / 2), white, 0.28)
+    local cache = mp.get_property_number("demuxer-cache-time")
+    if cache and dur and dur > 0 and pos then
+        local cx1 = sx0 + (sx1 - sx0) * math.max(0, math.min(1, cache / dur))
+        if cx1 > fx then ev[#ev + 1] = fill(rrect(fx, sy - th / 2, cx1, sy + th / 2, th / 2), white, 0.28) end
     end
-    local kr = 18 * S
-    ev[#ev + 1] = shape(rrect(fx - kr, sy - kr, fx + kr, sy + kr, kr), "#FFFFFF")
-    hit.seek = { x0 = sx0 - kr, x1 = sx1 + kr, y0 = sy - 26 * S, y1 = sy + 26 * S }
+    if fx > sx0 + 1 then ev[#ev + 1] = fill(rrect(sx0, sy - th / 2, fx, sy + th / 2, th / 2), ACCENT) end
+    local kr = (seek_hot and 12 or 8) * S
+    ev[#ev + 1] = fill(circle(fx, sy, kr), white)
 
-    -- buttons
-    local defs = {
-        { id = "back", label = "−10 s", w = 150 },
-        { id = "pause", label = paused and "Play" or "Pause", icon = paused and "play" or "pause", w = 200,
-            bg = "#00A4DC", fg = "#00141D", hov = "#33BDF0" },
-        { id = "fwd", label = "+30 s", w = 150 },
-        { id = "sub", label = "Subtitles: " .. track_label("sub"), w = 280 },
-        { id = "audio", label = "Audio: " .. track_label("audio"), w = 260 },
-        { id = "stop", label = "Stop", icon = "stop", w = 170, bg = "#B3261E", fg = "#FFFFFF", hov = "#D23A30" },
-    }
-    local gap = 12 * S
-    local total = -gap
-    for _, d in ipairs(defs) do total = total + d.w * S + gap end
-    local bx = math.max(pad, (w - total) / 2)
-    local by0 = h - pad - btn_h
-    hit.buttons = {}
-    for _, d in ipairs(defs) do
-        local bw = d.w * S
-        local r = { id = d.id, x0 = bx, y0 = by0, x1 = bx + bw, y1 = by0 + btn_h }
-        local hov = st.hover and inside(r, st.mx, st.my)
-        local bg = d.bg or "#262C35"
-        if hov then bg = d.hov or "#343C48" end
-        ev[#ev + 1] = shape(rrect(r.x0, r.y0, r.x1, r.y1, 16 * S), bg)
-        local fg = d.fg or "#E8EAED"
-        local cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-        if d.icon then
-            ev[#ev + 1] = icon(d.icon, cx - 34 * S, cy, S, fg)
-            ev[#ev + 1] = text(cx - 14 * S, cy, 4, math.floor(21 * S), fg, true, esc(d.label))
-        else
-            ev[#ev + 1] = text(cx, cy, 5, math.floor(21 * S), fg, true, esc(d.label))
+    local mid = w / 2
+    button("rew", mid - 120 * S, cy, 34 * S, function(o) icon_skip(ev, mid - 120 * S, cy, S, white, "10", -1) end)
+    button("play", mid, cy, 42 * S, function(o)
+        if paused then icon_play(ev, mid + 3 * S, cy, S * 1.15, white) else icon_pause(ev, mid, cy, S * 1.05, white) end
+    end)
+    button("fwd", mid + 120 * S, cy, 34 * S, function(o) icon_skip(ev, mid + 120 * S, cy, S, white, "30", 1) end)
+    local ax = w - pad - 26 * S
+    local sx = ax - 84 * S
+    button("sub", sx, cy, 30 * S, function(o) icon_subs(ev, sx, cy, S, white) end)
+    button("audio", ax, cy, 30 * S, function(o) icon_audio(ev, ax, cy, S, white) end)
+    hit.top = ty - 30 * S
+
+    -- track picker
+    if st.menu then
+        local items = track_items(st.menu)
+        local row = 54 * S
+        local mw = 420 * S
+        local mx1 = w - pad + 10 * S
+        local mx0 = mx1 - mw
+        local my1 = cy - 46 * S
+        local heading = 48 * S
+        local my0 = my1 - heading - row * #items - 12 * S
+        ev[#ev + 1] = fill(rrect(mx0, my0, mx1, my1, 18 * S), "#101418", 0.88)
+        ev[#ev + 1] = text(mx0 + 24 * S, my0 + heading / 2 + 6 * S, 4, 18 * S, white,
+            true, st.menu == "audio" and "AUDIO" or "SUBTITLES", 0.6)
+        local y = my0 + heading
+        for _, it in ipairs(items) do
+            local r = { id = "pick", track = it.id, x0 = mx0 + 8 * S, y0 = y, x1 = mx1 - 8 * S, y1 = y + row }
+            if hovered(r) then ev[#ev + 1] = fill(rrect(r.x0, r.y0, r.x1, r.y1, 12 * S), white, 0.12) end
+            if it.selected then
+                local kx, ky = r.x0 + 22 * S, y + row / 2
+                ev[#ev + 1] = fill(poly({ { kx - 8 * S, ky }, { kx - 5 * S, ky - 3 * S }, { kx - 1 * S, ky + 1 * S },
+                    { kx + 8 * S, ky - 8 * S }, { kx + 11 * S, ky - 5 * S }, { kx - 1 * S, ky + 7 * S } }), ACCENT)
+            end
+            ev[#ev + 1] = text(r.x0 + 44 * S, y + row / 2, 4, 20 * S, white, it.selected, esc(it.label),
+                it.selected and 1 or 0.85)
+            hit.menu[#hit.menu + 1] = r
+            y = y + row
         end
-        hit.buttons[#hit.buttons + 1] = r
-        bx = bx + bw + gap
+        hit.menu_box = { x0 = mx0, y0 = my0, x1 = mx1, y1 = my1 }
     end
-    hit.top = top
-    hit.buttons[#hit.buttons + 1] = back
 
     ov.data = table.concat(ev, "\n")
     ov:update()
@@ -205,19 +357,18 @@ local function seek_to_x(x, exact)
     local dur = mp.get_property_number("duration")
     local r = hit.seek
     if not dur or not r then return end
-    local x0, x1 = r.x0 + (r.y1 - r.y0) / 2 * 0.7, r.x1 - (r.y1 - r.y0) / 2 * 0.7
+    local x0, x1 = r.x0 + 12, r.x1 - 12
     local f = math.max(0, math.min(1, (x - x0) / (x1 - x0)))
     st.drag_frac = f
     mp.commandv("no-osd", "seek", f * dur, exact and "absolute+exact" or "absolute+keyframes")
 end
 
 local actions = {
-    back = function() mp.commandv("no-osd", "seek", -10, "relative") end,
+    rew = function() mp.commandv("no-osd", "seek", -10, "relative") end,
     fwd = function() mp.commandv("no-osd", "seek", 30, "relative") end,
-    pause = function() mp.commandv("cycle", "pause") end,
-    sub = function() mp.commandv("no-osd", "cycle", "sub") end,
-    audio = function() mp.commandv("no-osd", "cycle", "audio") end,
-    stop = function() mp.commandv("quit") end,
+    play = function() mp.commandv("cycle", "pause") end,
+    sub = function() st.menu = (st.menu ~= "sub") and "sub" or nil end,
+    audio = function() st.menu = (st.menu ~= "audio") and "audio" or nil end,
     exit = function() mp.commandv("quit") end,
 }
 
@@ -239,6 +390,28 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
         if not st.visible then
             show(); render(); return
         end
+        if st.menu then
+            for _, r in ipairs(hit.menu or {}) do
+                if inside(r, x, y) then
+                    mp.set_property(st.menu == "audio" and "aid" or "sid", tostring(r.track))
+                    st.menu = nil
+                    show()
+                    mp.add_timeout(0.15, render)
+                    return
+                end
+            end
+            if not inside(hit.menu_box, x, y) then
+                local on_toggle = false
+                for _, b in ipairs(hit.buttons) do
+                    if (b.id == "sub" or b.id == "audio") and inside(b, x, y) then on_toggle = true end
+                end
+                if not on_toggle then
+                    st.menu = nil; show(); render(); return
+                end
+            else
+                return
+            end
+        end
         if inside(hit.seek, x, y) then
             st.dragging = true
             seek_to_x(x, false)
@@ -249,11 +422,12 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
             if inside(b, x, y) then
                 actions[b.id]()
                 show()
+                render()
                 mp.add_timeout(0.15, render)
                 return
             end
         end
-        if y < hit.top and y > hit.head then -- tap on the picture: hide the bars
+        if y < hit.top and y > hit.head then -- tap on the picture: hide the controls
             st.visible = false
             render()
         end
@@ -271,26 +445,31 @@ end, { complex = true })
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "jellyxr-dbl", function() end)
 mp.add_forced_key_binding("MBTN_RIGHT", "jellyxr-right", function() show(); render() end)
 
--- Bars disappear when the pointer leaves the window, or stops moving for 3 s
--- (unless it rests on one of the bars).
+-- Controls disappear when the pointer leaves the window, or stops moving for 3 s
+-- (unless it rests on the controls or a track list is open).
 mp.add_periodic_timer(0.25, function()
     local idle = mp.get_time() - st.last_move
     local over = st.hover and (st.my >= hit.top or st.my <= hit.head)
-    if st.visible and not st.dragging and mp.get_time() > st.hold_until then
+    if st.visible and not st.dragging and not st.menu and mp.get_time() > st.hold_until then
         if (not st.hover and idle > 0.75) or (idle > HIDE_AFTER and not over) then
             st.visible = false
         end
     end
+    if st.menu and not st.hover and idle > HIDE_AFTER * 2 then
+        st.menu = nil
+        st.visible = false
+    end
     render()
 end)
 
-mp.observe_property("pause", "bool", function() render() end)
-mp.observe_property("osd-dimensions", "native", function() render() end)
--- Show the bars for a while: at start, and on request (script-message jellyxr-show <secs>).
-local function hold(secs)
+-- Show the controls for a while: at start, and on request (script-message jellyxr-show <secs> [menu]).
+local function hold(secs, menu)
     show()
     st.hold_until = mp.get_time() + (tonumber(secs) or HIDE_AFTER)
+    if menu == "audio" or menu == "sub" then st.menu = menu end
     render()
 end
+mp.observe_property("pause", "bool", function() render() end)
+mp.observe_property("osd-dimensions", "native", function() render() end)
 mp.register_event("file-loaded", function() hold(HIDE_AFTER) end)
 mp.register_script_message("jellyxr-show", hold)
