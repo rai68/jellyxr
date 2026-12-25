@@ -13,9 +13,11 @@ cargo build --release
 install -Dm755 target/release/jellyxr "$BINDIR/jellyxr"
 install -Dm644 data/io.github.jellyxr.svg "$ICONS/scalable/apps/io.github.jellyxr.svg"
 install -Dm644 data/io.github.jellyxr.png "$ICONS/256x256/apps/io.github.jellyxr.png"
+install -Dm644 data/io.github.jellyxr-64.png "$ICONS/64x64/apps/io.github.jellyxr.png"
 mkdir -p "$APPS"
 sed "s|@BINDIR@|$BINDIR|" data/jellyxr.desktop.in > "$APPS/jellyxr.desktop"
-chmod 644 "$APPS/jellyxr.desktop"
+sed "s|@BINDIR@|$BINDIR|" data/jellyxr-player.desktop.in > "$APPS/jellyxr-player.desktop"
+chmod 644 "$APPS/jellyxr.desktop" "$APPS/jellyxr-player.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$ICONS" 2>/dev/null || true
 

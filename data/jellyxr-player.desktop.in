@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JellyXR Player
+Comment=JellyXR video window (mpv)
+Exec=@BINDIR@/jellyxr
+Icon=io.github.jellyxr
+NoDisplay=true
+Terminal=false
+StartupWMClass=io.github.jellyxr.player

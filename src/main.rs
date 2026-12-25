@@ -49,6 +49,14 @@ progressbar.tile-progress progress { min-height: 8px; background: #00a4dc; borde
          margin: 8px; font-weight: 800; font-size: 20px; }
 scrollbar slider { min-width: 16px; min-height: 16px; border-radius: 8px; background: #48515c; }
 .toast { background: #2a313b; padding: 18px 30px; border-radius: 18px; margin: 28px; font-size: 21px; }
+.nowplaying { background: #171b21; border-top: 3px solid #00a4dc; padding: 12px 24px 16px 24px; }
+.np-title { font-size: 22px; font-weight: 700; }
+.np-time { font-size: 20px; color: #c9ced4; font-feature-settings: "tnum"; }
+scale.seek trough { min-height: 14px; border-radius: 7px; background: #2c333d; }
+scale.seek highlight { background: #00a4dc; border-radius: 7px; }
+scale.seek slider { min-width: 36px; min-height: 36px; border-radius: 18px; background: #ffffff; margin: -12px; }
+button.stop { background: #b3261e; color: #ffffff; }
+button.stop:hover { background: #d23a30; }
 .qc-code { font-size: 80px; font-weight: 800; letter-spacing: 10px; color: #00a4dc; }
 "#;
 
@@ -175,6 +183,13 @@ struct Ui {
     api: RefCell<Option<Api>>,
     counter: Cell<u32>,
     playing: Cell<bool>,
+    status: player::Shared,
+    np_rev: gtk::Revealer,
+    np_title: gtk::Label,
+    np_time: gtk::Label,
+    np_scale: gtk::Scale,
+    np_pause: gtk::Button,
+    np_last_seek: Cell<std::time::Instant>,
 }
 
 impl Ui {
@@ -225,7 +240,60 @@ impl Ui {
         toast_rev.set_transition_type(gtk::RevealerTransitionType::SlideUp);
         toast_rev.set_can_target(false);
         overlay.add_overlay(&toast_rev);
-        window.set_child(Some(&overlay));
+        overlay.set_vexpand(true);
+
+        // ---- Now Playing bar: on-screen controls for mpv (no keyboard in VR) ----
+        let np = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        np.add_css_class("nowplaying");
+        let np_top = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        let np_title = label("", &["np-title"]);
+        np_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        np_title.set_hexpand(true);
+        let np_time = label("", &["np-time"]);
+        np_top.append(&label("Now playing", &["dim"]));
+        np_top.append(&np_title);
+        np_top.append(&np_time);
+        np.append(&np_top);
+        let np_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
+        np_scale.set_draw_value(false);
+        np_scale.add_css_class("seek");
+        np_scale.set_margin_top(6);
+        np_scale.set_margin_bottom(6);
+        np.append(&np_scale);
+        let np_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        np_buttons.set_halign(gtk::Align::Center);
+        let np_pause = gtk::Button::with_label("⏸  Pause");
+        np_pause.add_css_class("primary");
+        np_pause.set_size_request(200, -1);
+        let mk = |text: &str, cmd: serde_json::Value| {
+            let b = gtk::Button::with_label(text);
+            b.connect_clicked(move |_| {
+                player::command(cmd.clone());
+            });
+            b
+        };
+        np_buttons.append(&mk("⏪  10 s", serde_json::json!(["seek", -10, "relative"])));
+        np_buttons.append(&np_pause);
+        np_buttons.append(&mk("30 s  ⏩", serde_json::json!(["seek", 30, "relative"])));
+        np_buttons.append(&mk("Subtitles", serde_json::json!(["cycle", "sub"])));
+        np_buttons.append(&mk("Audio", serde_json::json!(["cycle", "audio"])));
+        np_buttons.append(&mk("⛶  Fullscreen", serde_json::json!(["cycle", "fullscreen"])));
+        let stop = mk("■  Stop", serde_json::json!(["quit"]));
+        stop.add_css_class("stop");
+        np_buttons.append(&stop);
+        np.append(&np_buttons);
+        np_pause.connect_clicked(|_| {
+            player::command(serde_json::json!(["cycle", "pause"]));
+        });
+        let np_rev = gtk::Revealer::new();
+        np_rev.set_child(Some(&np));
+        np_rev.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+        np_rev.set_reveal_child(false);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&overlay);
+        root.append(&np_rev);
+        window.set_child(Some(&root));
 
         let ui = Rc::new(Ui {
             window,
@@ -241,6 +309,22 @@ impl Ui {
             api: RefCell::new(None),
             counter: Cell::new(0),
             playing: Cell::new(false),
+            status: Default::default(),
+            np_rev,
+            np_title,
+            np_time,
+            np_scale,
+            np_pause,
+            np_last_seek: Cell::new(std::time::Instant::now()),
+        });
+
+        let w = Rc::downgrade(&ui);
+        ui.np_scale.connect_change_value(move |_, _, v| {
+            if let Some(u) = w.upgrade() {
+                u.np_last_seek.set(std::time::Instant::now());
+                player::command(serde_json::json!(["seek", v, "absolute+keyframes"]));
+            }
+            glib::Propagation::Proceed
         });
 
         let w = Rc::downgrade(&ui);
@@ -1174,13 +1258,28 @@ impl Ui {
 
     // ---------- playback ----------
 
+    fn update_now_playing(&self) {
+        let s = self.status.lock().unwrap().clone();
+        if !s.loaded {
+            return;
+        }
+        self.np_time.set_text(&format!("{} / {}", hms(s.pos), hms(s.dur)));
+        self.np_pause.set_label(if s.paused { "▶  Play" } else { "⏸  Pause" });
+        if s.dur > 0.0 && (self.np_scale.adjustment().upper() - s.dur).abs() > 0.5 {
+            self.np_scale.set_range(0.0, s.dur);
+        }
+        if self.np_last_seek.get().elapsed().as_millis() > 1500 {
+            self.np_scale.set_value(s.pos);
+        }
+    }
+
     fn play(self: &Rc<Self>, it: &Item, start: f64) {
         if self.playing.get() {
-            self.toast("A video is already playing. Close the mpv window first.");
+            self.toast("A video is already playing. Press ■ Stop in the bar at the bottom first.");
             return;
         }
         self.playing.set(true);
-        self.toast("Starting mpv… the video opens in a new window.");
+        self.toast("Starting the player… the video opens in a new window. Controls are in the bar below.");
         let title = match (&it.series_name, it.ep_code()) {
             (Some(s), Some(c)) => format!("{s} {c} – {}", it.name),
             _ => it.name.clone(),
@@ -1191,12 +1290,27 @@ impl Ui {
             media_source_id: it.media_source_id(),
             title,
             start,
+            status: self.status.clone(),
         };
+        self.np_title.set_text(&req.title);
+        self.np_time.set_text("Loading…");
+        self.np_scale.set_range(0.0, 1.0);
+        self.np_scale.set_value(0.0);
+        self.np_rev.set_reveal_child(true);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(500), move || match weak.upgrade() {
+            Some(u) if u.playing.get() => {
+                u.update_now_playing();
+                glib::ControlFlow::Continue
+            }
+            _ => glib::ControlFlow::Break,
+        });
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let r = gio::spawn_blocking(move || player::run(req)).await;
             let Some(ui) = weak.upgrade() else { return };
             ui.playing.set(false);
+            ui.np_rev.set_reveal_child(false);
             match r {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => ui.toast(&e),

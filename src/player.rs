@@ -3,6 +3,8 @@
 //! mpv starts idle; the auth header, start position and URL are sent over the
 //! IPC socket, so the access token never appears on a command line (`ps`).
 //! Progress is reported to Jellyfin every 10 s and on pause/unpause/stop.
+//! The UI reads `Status` and sends commands with `command()` (no keyboard
+//! needed in VR).
 
 use crate::api::{self, Api};
 use serde_json::{Value, json};
@@ -10,9 +12,35 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MPV_APP: &str = "io.mpv.Mpv";
+/// WM_CLASS instance name of the video window (matches jellyxr-player.desktop).
+pub const PLAYER_WM_NAME: &str = "io.github.jellyxr.player";
+
+const ICON_PNG: &[u8] = include_bytes!("../data/io.github.jellyxr-64.png");
+
+#[derive(Default, Clone)]
+pub struct Status {
+    pub active: bool,
+    pub loaded: bool,
+    pub pos: f64,
+    pub dur: f64,
+    pub paused: bool,
+}
+
+pub type Shared = Arc<Mutex<Status>>;
+
+static CONTROL: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+/// Send an mpv IPC command, e.g. `json!(["cycle", "pause"])`. Returns false if nothing is playing.
+pub fn command(cmd: Value) -> bool {
+    match CONTROL.lock().unwrap().as_mut() {
+        Some(s) => send(s, json!({ "command": cmd })).is_ok(),
+        None => false,
+    }
+}
 
 pub struct PlayRequest {
     pub api: Api,
@@ -20,6 +48,7 @@ pub struct PlayRequest {
     pub media_source_id: String,
     pub title: String,
     pub start: f64,
+    pub status: Shared,
 }
 
 /// Video output options. Override with JELLYXR_MPV_ARGS="--opt1 --opt2".
@@ -41,6 +70,13 @@ fn mpv_args() -> Vec<String> {
     .map(|s| s.to_string())
     .collect()
 }
+
+/// Large, JellyXR-coloured on-screen controller with window buttons (incl. close),
+/// since the window has no frame and there is no keyboard in VR.
+const OSC_OPTS: &str = "osc-layout=bottombar,osc-scalewindowed=2.0,osc-scalefullscreen=2.0,\
+osc-windowcontrols=yes,osc-seekbarstyle=bar,osc-hidetimeout=3000,osc-fadeduration=150,\
+osc-deadzonesize=0.3,osc-timecode_color=#00A4DC,osc-background_color=#0F1216,\
+osc-held_element_color=#33BDF0";
 
 fn send(w: &mut UnixStream, v: Value) -> std::io::Result<()> {
     let mut s = v.to_string();
@@ -96,8 +132,44 @@ pub fn socket_dir() -> PathBuf {
     PathBuf::from(rt).join("app").join(MPV_APP)
 }
 
+/// Give the mpv window the JellyXR icon (mpv always sets its own _NET_WM_ICON).
+/// Uses the host's `xprop`; silently does nothing if it is missing.
+fn set_window_icon(window_id: u64) {
+    use gtk::gdk;
+    use gtk::prelude::*;
+    let Ok(tex) = gdk::Texture::from_bytes(&gtk::glib::Bytes::from_static(ICON_PNG)) else { return };
+    let (w, h) = (tex.width() as usize, tex.height() as usize);
+    let mut dl = gdk::TextureDownloader::new(&tex);
+    dl.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = dl.download_bytes();
+    let mut data = format!("{w},{h}");
+    for y in 0..h {
+        for x in 0..w {
+            let p = &bytes[y * stride + x * 4..y * stride + x * 4 + 4];
+            let argb = (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+            data.push_str(&format!(",{argb}"));
+        }
+    }
+    let _ = Command::new("xprop")
+        .args(["-id", &format!("{window_id:#x}"), "-format", "_NET_WM_ICON", "32c", "-set", "_NET_WM_ICON", &data])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Runs one playback session; blocks until mpv exits.
 pub fn run(r: PlayRequest) -> Result<(), String> {
+    let set_status = |f: &dyn Fn(&mut Status)| f(&mut r.status.lock().unwrap());
+    set_status(&|s| {
+        *s = Status { active: true, pos: r.start, ..Default::default() };
+    });
+    let result = run_inner(&r);
+    *CONTROL.lock().unwrap() = None;
+    set_status(&|s| s.active = false);
+    result
+}
+
+fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let dir = socket_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let sock = dir.join(format!("jellyxr-{}.sock", std::process::id()));
@@ -110,6 +182,10 @@ pub fn run(r: PlayRequest) -> Result<(), String> {
         .arg("--idle=once")
         .arg("--force-window=yes")
         .arg("--keep-open=no")
+        .arg("--border=no")
+        .arg(format!("--x11-name={PLAYER_WM_NAME}"))
+        .arg(format!("--script-opts={OSC_OPTS}"))
+        .arg("--osd-font-size=44")
         .arg(format!("--title={} — JellyXR", r.title.replace('\n', " ")))
         .stdin(Stdio::null())
         .spawn()
@@ -134,18 +210,21 @@ pub fn run(r: PlayRequest) -> Result<(), String> {
         .set_read_timeout(Some(Duration::from_millis(250)))
         .map_err(|e| e.to_string())?;
     let mut w = stream.try_clone().map_err(|e| e.to_string())?;
-    let mut rd = BufReader::new(stream);
+    let mut rd = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
 
     let url = r.api.stream_url(&r.item_id, &r.media_source_id);
+    let start = if r.start > 1.0 { format!("{:.3}", r.start) } else { "none".to_string() };
     let setup = [
         json!({"command": ["set_property", "http-header-fields", [r.api.auth_only_header()]]}),
-        json!({"command": ["set_property", "start", if r.start > 1.0 { format!("{:.3}", r.start) } else { "none".to_string() }]}),
+        json!({"command": ["set_property", "start", start]}),
+        json!({"command": ["set_property", "force-media-title", r.title]}),
         json!({"command": ["observe_property", 1, "pause"]}),
         json!({"command": ["loadfile", url]}),
     ];
     for c in setup {
         send(&mut w, c).map_err(|e| format!("mpv IPC: {e}"))?;
     }
+    *CONTROL.lock().unwrap() = Some(stream);
 
     let rep = Reporter {
         api: &r.api,
@@ -159,15 +238,19 @@ pub fn run(r: PlayRequest) -> Result<(), String> {
     let mut paused = false;
     let mut loaded = false;
     let mut eof = false;
+    let mut icon_done = false;
     let mut load_error: Option<String> = None;
     let mut last_poll = Instant::now() - Duration::from_secs(5);
     let mut last_report = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
 
     loop {
-        if last_poll.elapsed() >= Duration::from_secs(1) {
+        if last_poll.elapsed() >= Duration::from_millis(500) {
             let _ = send(&mut w, json!({"command": ["get_property", "time-pos"], "request_id": 10}));
             let _ = send(&mut w, json!({"command": ["get_property", "duration"], "request_id": 11}));
+            if !icon_done {
+                let _ = send(&mut w, json!({"command": ["get_property", "window-id"], "request_id": 12}));
+            }
             last_poll = Instant::now();
         }
         if loaded && last_report.elapsed() >= Duration::from_secs(10) {
@@ -188,6 +271,12 @@ pub fn run(r: PlayRequest) -> Result<(), String> {
                     Some(11) => {
                         if let Some(d) = msg["data"].as_f64() {
                             dur = d;
+                        }
+                    }
+                    Some(12) => {
+                        if let Some(id) = msg["data"].as_u64().filter(|&id| id != 0) {
+                            icon_done = true;
+                            std::thread::spawn(move || set_window_icon(id));
                         }
                     }
                     _ => {}
@@ -215,12 +304,18 @@ pub fn run(r: PlayRequest) -> Result<(), String> {
                     },
                     _ => {}
                 }
+                let mut s = r.status.lock().unwrap();
+                s.pos = pos;
+                s.dur = dur;
+                s.paused = paused;
+                s.loaded = loaded;
             }
             Ok(_) => {} // partial line, keep reading
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
             Err(_) => break,
         }
     }
+    *CONTROL.lock().unwrap() = None;
 
     if loaded {
         let final_pos = if eof && dur > 0.0 { dur } else { pos };
