@@ -1551,13 +1551,35 @@ impl Ui {
         });
     }
 
+    /// Open another episode's page in place of the current one (Back still goes
+    /// to where you came from, not through every episode).
+    fn swap_details(self: &Rc<Self>, id: String, name: String) {
+        self.open_details(id, name);
+        let below = {
+            let mut h = self.history.borrow_mut();
+            let n = h.len();
+            if n >= 2 { Some(h.remove(n - 2).name) } else { None }
+        };
+        if let Some(c) = below.and_then(|n| self.stack.child_by_name(&n)) {
+            self.stack.remove(&c);
+        }
+        self.update_header();
+    }
+
     fn open_details(self: &Rc<Self>, id: String, name: String) {
         self.new_page(&name, move |ui, page| {
             let api = ui.api();
             let (id, page) = (id.clone(), page.clone());
             ui.run(
-                move || api.item(&id),
-                move |ui, it| {
+                move || {
+                    let it = api.item(&id)?;
+                    let adj = match (&it.series_id, it.kind.as_str()) {
+                        (Some(sid), "Episode") => api.adjacent(sid, &id).unwrap_or((None, None)),
+                        _ => (None, None),
+                    };
+                    Ok((it, adj))
+                },
+                move |ui, (it, (prev, next))| {
                     clear(&page);
                     let v = padded_vbox(16);
                     let shape = if it.kind == "Episode" || it.poster().is_none() { Shape::BigWide } else { Shape::BigPoster };
@@ -1634,6 +1656,22 @@ impl Ui {
                             }),
                         );
                     }
+                    // previous / next episode: open its page in place of this one
+                    let nav = gtk::Box::new(gtk::Orientation::Horizontal, px(14));
+                    for (ep, text) in [(prev, "‹  Previous episode"), (next, "Next episode  ›")] {
+                        let Some(ep) = ep else { continue };
+                        let w2 = w.clone();
+                        mk(
+                            &nav,
+                            text,
+                            false,
+                            Box::new(move || {
+                                if let Some(u) = w2.upgrade() {
+                                    u.swap_details(ep.id.clone(), ep.name.clone());
+                                }
+                            }),
+                        );
+                    }
                     if let (Some(sid), Some(sname)) = (it.series_id.clone(), it.series_name.clone()) {
                         let w2 = w.clone();
                         mk(
@@ -1649,6 +1687,9 @@ impl Ui {
                     }
                     info.append(&buttons);
                     info.append(&buttons2);
+                    if nav.first_child().is_some() {
+                        info.append(&nav);
+                    }
                     v.append(&head);
                     page.append(&scrolled(&ui.with_backdrop(&it, &v)));
                     if ui.is_top(&page) {
@@ -1706,7 +1747,6 @@ impl Ui {
         let mut req = player::PlayRequest {
             api: self.api(),
             item_id: it.id.clone(),
-            media_source_id: it.media_source_id(),
             title,
             start,
             status: self.status.clone(),

@@ -129,3 +129,15 @@ including GPU buffers, used ~350 MB with the old 96 MB buffer.
 ## License
 
 MIT
+
+## Up Next and episode navigation
+
+Near the end of an episode an **Up Next** card appears in the player (bottom right) with the
+next episode's name and a countdown: **Play now** skips the wait, **Cancel** lets the episode
+end and closes the player as before. When the countdown runs out the next episode plays in the
+same player window, and the finished one is marked watched on the server. The card appears
+30 seconds before the end by default (15/30/45/60 in Settings → Playback), or when the credits
+start if your server marks them (Jellyfin media segments). Autoplay can be switched off there.
+
+An episode's page has **Previous episode** and **Next episode** buttons. They replace the page
+in place, so Back still returns to where you came from.

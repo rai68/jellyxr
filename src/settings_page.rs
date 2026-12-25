@@ -350,6 +350,34 @@ impl Ui {
             true,
         );
         let sw = gtk::Switch::new();
+        sw.set_active(cur.autoplay);
+        let weak = Rc::downgrade(self);
+        sw.connect_active_notify(move |sw| {
+            if let Some(u) = weak.upgrade() {
+                u.change(|s| s.autoplay = sw.is_active());
+            }
+        });
+        row(
+            &card,
+            "Autoplay next episode",
+            "Near the end of an episode an Up Next card counts down, then the next episode plays. \
+             Cancel on the card stops it for that episode.",
+            &sw,
+            false,
+        );
+        let weak = Rc::downgrade(self);
+        row(
+            &card,
+            "Show Up Next",
+            "How long before the end the card appears (or when the credits start, if your server marks them).",
+            &choice(&opts(settings::UPNEXT_SECS), &cur.upnext_secs.to_string(), move |id| {
+                if let Some(u) = weak.upgrade() {
+                    u.change(|s| s.upnext_secs = id.parse().unwrap_or(30));
+                }
+            }),
+            true,
+        );
+        let sw = gtk::Switch::new();
         sw.set_active(cur.embed);
         let weak = Rc::downgrade(self);
         sw.connect_active_notify(move |sw| {

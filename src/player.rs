@@ -49,7 +49,6 @@ pub fn command(cmd: Value) -> bool {
 pub struct PlayRequest {
     pub api: Api,
     pub item_id: String,
-    pub media_source_id: String,
     pub title: String,
     pub start: f64,
     pub status: Shared,
@@ -80,8 +79,8 @@ fn ticks(secs: f64) -> i64 {
 
 struct Reporter<'a> {
     api: &'a Api,
-    item: &'a str,
-    source: &'a str,
+    item: String,
+    source: String,
     session: String,
     transcoding: bool,
 }
@@ -115,6 +114,44 @@ impl Reporter<'_> {
     }
     fn stopped(&self, pos: f64) {
         self.report("/Sessions/Playing/Stopped", self.body(pos, false, None));
+    }
+}
+
+/// What is being played: the item, its streams, and the episode that follows it.
+struct Media {
+    item_id: String,
+    source_id: String,
+    title: String,
+    source_bitrate: u64,
+    streams: Vec<MediaStream>,
+    /// Next episode (for Up Next / autoplay) and its title.
+    next: Option<(String, String, String)>,
+    /// Where the credits start, if the server knows (media segments).
+    credits: Option<f64>,
+}
+
+impl Media {
+    fn load(api: &Api, item_id: &str, title: &str) -> Media {
+        let it = api.item(item_id).ok();
+        let ms = it.as_ref().and_then(|i| i.media_source());
+        let mut m = Media {
+            item_id: item_id.to_string(),
+            source_id: ms.map(|m| m.id.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| item_id.to_string()),
+            title: title.to_string(),
+            source_bitrate: ms.and_then(|m| m.bitrate).unwrap_or(0),
+            streams: ms.and_then(|m| m.media_streams.clone()).unwrap_or_default(),
+            next: None,
+            credits: api.credits_start(item_id),
+        };
+        if let Some(it) = it.filter(|i| i.kind == "Episode") {
+            if let Some(sid) = &it.series_id {
+                if let Ok((_, Some(n))) = api.adjacent(sid, item_id) {
+                    let short = [n.ep_code(), Some(n.name.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                    m.next = Some((n.id.clone(), n.full_title(), short));
+                }
+            }
+        }
+        m
     }
 }
 
@@ -178,7 +215,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         .arg(format!("--input-ipc-server={}", sock.display()))
         .arg("--idle=once")
         .arg("--force-window=yes")
-        .arg("--keep-open=no");
+        // stay open at the end, so JellyXR can load the next episode into the same window
+        .arg("--keep-open=yes");
     if let Some(wid) = r.embed {
         let script = dir.join("jellyxr-bar.lua");
         std::fs::write(&script, BAR_LUA).map_err(|e| format!("cannot write {}: {e}", script.display()))?;
@@ -226,30 +264,24 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut w = stream.try_clone().map_err(|e| e.to_string())?;
     let mut rd = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
 
-    // Media info (bitrate, audio and subtitle streams) for quality switching.
-    let (source_bitrate, streams) = match r.api.item(&r.item_id) {
-        Ok(it) => {
-            let ms = it.media_source();
-            (ms.and_then(|m| m.bitrate).unwrap_or(0), ms.and_then(|m| m.media_streams.clone()).unwrap_or_default())
-        }
-        Err(_) => (0, Vec::new()),
-    };
+    let mut media = Media::load(&r.api, &r.item_id, &r.title);
     let mut q = Quality {
         bitrate: r.settings.bitrate,
-        audio: streams.iter().find(|s| s.kind == "Audio").and_then(|s| s.index),
+        audio: media.streams.iter().find(|s| s.kind == "Audio").and_then(|s| s.index),
         session: api::rand_hex(16),
     };
     // Original quality is pointless above the file's own bitrate.
-    if source_bitrate > 0 && q.bitrate >= source_bitrate {
+    if media.source_bitrate > 0 && q.bitrate >= media.source_bitrate {
         q.bitrate = 0;
     }
-    let url = q.url(r);
+    let url = q.url(&r.api, &media);
     let start = if r.start > 1.0 { format!("{:.3}", r.start) } else { "none".to_string() };
     let setup = [
         json!({"command": ["set_property", "http-header-fields", [r.api.auth_only_header()]]}),
         json!({"command": ["set_property", "start", start]}),
-        json!({"command": ["set_property", "force-media-title", r.title]}),
+        json!({"command": ["set_property", "force-media-title", media.title]}),
         json!({"command": ["observe_property", 1, "pause"]}),
+        json!({"command": ["observe_property", 2, "eof-reached"]}),
         json!({"command": ["loadfile", url]}),
     ];
     for c in setup {
@@ -259,13 +291,16 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
 
     let mut rep = Reporter {
         api: &r.api,
-        item: &r.item_id,
-        source: &r.media_source_id,
+        item: media.item_id.clone(),
+        source: media.source_id.clone(),
         session: q.session.clone(),
         transcoding: q.bitrate > 0,
     };
-    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-info", source_bitrate.to_string(),
-        q.bitrate.to_string(), audio_list(&streams, q.audio).to_string()]}));
+    let info = |w: &mut UnixStream, media: &Media, q: &Quality| {
+        let _ = send(w, json!({"command": ["script-message", "jellyxr-info", media.source_bitrate.to_string(),
+            q.bitrate.to_string(), audio_list(&media.streams, q.audio).to_string()]}));
+    };
+    info(&mut w, &media, &q);
     let mut first_load = true;
 
     let mut pos = r.start;
@@ -273,6 +308,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut paused = false;
     let mut loaded = false;
     let mut eof = false;
+    // Up Next: card shown / dismissed by the user / "play now" pressed
+    let (mut upnext_shown, mut upnext_cancelled, mut go_next) = (false, false, false);
     let mut icon_done = r.embed.is_some();
     let (mut vw, mut vh) = (0i64, 0i64);
     let mut load_error: Option<String> = None;
@@ -295,6 +332,71 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         if loaded && last_report.elapsed() >= Duration::from_secs(10) {
             rep.progress(pos, paused, "TimeUpdate");
             last_report = Instant::now();
+        }
+        // Up Next card near the end (from the credits, or N seconds before the end)
+        if loaded && dur > 60.0 && r.settings.autoplay && !upnext_cancelled {
+            if let Some((_, _, short)) = &media.next {
+                let lead = r.settings.upnext_secs.clamp(5, 120) as f64;
+                let at = media.credits.filter(|c| *c > dur * 0.6 && *c < dur - 5.0).unwrap_or(dur - lead);
+                if !upnext_shown && pos >= at && pos < dur - 0.5 {
+                    upnext_shown = true;
+                    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-upnext", short]}));
+                } else if upnext_shown && pos < at - 3.0 {
+                    // seeked back before the end: hide it again
+                    upnext_shown = false;
+                    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-upnext-hide"]}));
+                }
+            }
+        }
+        // Move on to the next episode, or close at the end.
+        let at_end = eof && loaded;
+        if go_next || at_end {
+            let next = media.next.clone().filter(|_| go_next || (r.settings.autoplay && !upnext_cancelled));
+            match next {
+                Some((id, title, _)) => {
+                    // finish the current episode
+                    rep.stopped(if at_end && dur > 0.0 { dur } else { pos });
+                    if let Err(e) = r.api.set_played(&media.item_id, true) {
+                        eprintln!("jellyxr: mark played failed: {e}");
+                    }
+                    if rep.transcoding {
+                        let (api, old) = (r.api.clone(), rep.session.clone());
+                        std::thread::spawn(move || api.stop_transcode(&old));
+                    }
+                    media = Media::load(&r.api, &id, &title);
+                    q.session = api::rand_hex(16);
+                    q.audio = media.streams.iter().find(|s| s.kind == "Audio").and_then(|s| s.index);
+                    // keep the chosen quality; original if the new file is smaller than it
+                    if media.source_bitrate > 0 && q.bitrate >= media.source_bitrate {
+                        q.bitrate = 0;
+                    }
+                    rep.item = media.item_id.clone();
+                    rep.source = media.source_id.clone();
+                    rep.session = q.session.clone();
+                    rep.transcoding = q.bitrate > 0;
+                    (loaded, eof, go_next, upnext_shown, upnext_cancelled) = (false, false, false, false, false);
+                    (pos, dur) = (0.0, 0.0);
+                    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-upnext-hide"]}));
+                    let _ = send(&mut w, json!({"command": ["set_property", "start", "none"]}));
+                    let _ = send(&mut w, json!({"command": ["set_property", "force-media-title", media.title]}));
+                    let _ = send(&mut w, json!({"command": ["loadfile", q.url(&r.api, &media), "replace"]}));
+                    let _ = send(&mut w, json!({"command": ["set_property", "pause", false]}));
+                    info(&mut w, &media, &q);
+                }
+                None => {
+                    go_next = false;
+                    if at_end {
+                        let _ = send(&mut w, json!({"command": ["quit"]}));
+                        // the loop ends when mpv closes the socket
+                        eof = false;
+                        loaded = false;
+                        rep.stopped(dur);
+                        if let Err(e) = r.api.set_played(&media.item_id, true) {
+                            eprintln!("jellyxr: mark played failed: {e}");
+                        }
+                    }
+                }
+            }
         }
         match rd.read_until(b'\n', &mut buf) {
             Ok(0) => break, // mpv closed the socket: it exited
@@ -334,11 +436,11 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                         last_report = Instant::now();
                         if q.bitrate > 0 {
                             // a transcode carries one audio track and no subtitles: add text subtitles
-                            for st in streams.iter().filter(|s| s.kind == "Subtitle" && s.is_text_subtitle_stream == Some(true)) {
+                            for st in media.streams.iter().filter(|s| s.kind == "Subtitle" && s.is_text_subtitle_stream == Some(true)) {
                                 if let Some(i) = st.index {
                                     let title = st.display_title.clone().unwrap_or_default();
                                     let lang = st.language.clone().unwrap_or_default();
-                                    let url = r.api.subtitle_url(&r.item_id, &r.media_source_id, i);
+                                    let url = r.api.subtitle_url(&media.item_id, &media.source_id, i);
                                     let _ = send(&mut w, json!({"command": ["sub-add", url, "auto", title, lang]}));
                                 }
                             }
@@ -357,7 +459,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                         match args.first().map(String::as_str) {
                             Some("jellyxr-quality") => {
                                 if let Some(b) = args.get(1).and_then(|v| v.parse::<u64>().ok()) {
-                                    let b = if source_bitrate > 0 && b >= source_bitrate { 0 } else { b };
+                                    let b = if media.source_bitrate > 0 && b >= media.source_bitrate { 0 } else { b };
                                     changed = b != q.bitrate;
                                     q.bitrate = b;
                                 }
@@ -368,6 +470,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                                     q.audio = Some(i);
                                 }
                             }
+                            Some("jellyxr-next") => go_next = media.next.is_some(),
+                            Some("jellyxr-upnext-cancel") => upnext_cancelled = true,
                             _ => {}
                         }
                         if changed && loaded {
@@ -382,10 +486,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                             rep.transcoding = q.bitrate > 0;
                             loaded = false;
                             let _ = send(&mut w, json!({"command": ["set_property", "start", format!("{pos:.3}")]}));
-                            let _ = send(&mut w, json!({"command": ["loadfile", q.url(r), "replace"]}));
-                            let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-info",
-                                source_bitrate.to_string(), q.bitrate.to_string(),
-                                audio_list(&streams, q.audio).to_string()]}));
+                            let _ = send(&mut w, json!({"command": ["loadfile", q.url(&r.api, &media), "replace"]}));
+                            info(&mut w, &media, &q);
                         }
                     }
                     Some("property-change") if msg["name"] == "pause" => {
@@ -396,13 +498,19 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                             last_report = Instant::now();
                         }
                     }
-                    Some("end-file") => match msg["reason"].as_str() {
-                        Some("eof") => eof = true,
-                        Some("error") => {
-                            load_error = Some(msg["file_error"].as_str().unwrap_or("unknown error").to_string())
+                    // with keep-open, mpv pauses on the last frame instead of quitting
+                    Some("property-change") if msg["name"] == "eof-reached" => {
+                        if msg["data"].as_bool() == Some(true) && loaded {
+                            eof = true;
                         }
-                        _ => {}
-                    },
+                    }
+                    Some("end-file") => {
+                        if msg["reason"].as_str() == Some("error") {
+                            load_error = Some(msg["file_error"].as_str().unwrap_or("unknown error").to_string());
+                            // nothing more will play: close mpv
+                            let _ = send(&mut w, json!({"command": ["quit"]}));
+                        }
+                    }
                     _ => {}
                 }
                 let mut s = r.status.lock().unwrap();
@@ -424,20 +532,18 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     }
 
     if loaded {
-        let final_pos = if eof && dur > 0.0 { dur } else { pos };
-        rep.stopped(final_pos);
-        let finished = eof || (dur > 0.0 && final_pos / dur >= 0.92);
-        if finished {
-            if let Err(e) = r.api.set_played(&r.item_id, true) {
+        rep.stopped(pos);
+        if dur > 0.0 && pos / dur >= 0.92 {
+            if let Err(e) = r.api.set_played(&media.item_id, true) {
                 eprintln!("jellyxr: mark played failed: {e}");
             }
         }
     }
     let _ = child.wait();
     let _ = std::fs::remove_file(&sock);
-    match (loaded, load_error) {
-        (false, Some(e)) => Err(format!("mpv could not open the video: {e}")),
-        (true, Some(e)) => Err(format!("The video stopped: {e}")),
+    match (first_load, load_error) {
+        (true, Some(e)) => Err(format!("mpv could not open the video: {e}")),
+        (false, Some(e)) => Err(format!("The video stopped: {e}")),
         _ => Ok(()),
     }
 }
@@ -452,13 +558,13 @@ struct Quality {
 }
 
 impl Quality {
-    fn url(&self, r: &PlayRequest) -> String {
+    fn url(&self, api: &Api, m: &Media) -> String {
         if self.bitrate == 0 {
-            return r.api.stream_url(&r.item_id, &r.media_source_id);
+            return api.stream_url(&m.item_id, &m.source_id);
         }
-        let mut u = r.api.transcode_url(
-            &r.item_id,
-            &r.media_source_id,
+        let mut u = api.transcode_url(
+            &m.item_id,
+            &m.source_id,
             &self.session,
             self.bitrate,
             settings::max_height_for(self.bitrate),

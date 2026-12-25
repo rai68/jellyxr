@@ -33,6 +33,9 @@ pub struct Settings {
     pub video_buffer: u32,
     /// "low", "balanced" or "high": shifts the Auto buffer; Low also uses fewer decoder threads.
     pub memory_mode: String,
+    /// Play the next episode automatically, with an Up Next card this many seconds before the end.
+    pub autoplay: bool,
+    pub upnext_secs: u32,
 }
 
 impl Default for Settings {
@@ -52,6 +55,8 @@ impl Default for Settings {
             cursor_size: 28,
             video_buffer: 0,
             memory_mode: "balanced".into(),
+            autoplay: true,
+            upnext_secs: 30,
         }
     }
 }
@@ -78,6 +83,8 @@ pub const BUFFERS: &[(&str, &str)] = &[
     ("96", "Large · 96 MB"),
     ("192", "Huge · 192 MB"),
 ];
+
+pub const UPNEXT_SECS: &[(&str, &str)] = &[("15", "15 s"), ("30", "30 s"), ("45", "45 s"), ("60", "60 s")];
 
 pub const MEMORY_MODES: &[(&str, &str)] =
     &[("low", "Low"), ("balanced", "Balanced (default)"), ("high", "High")];

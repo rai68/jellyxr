@@ -30,6 +30,7 @@ local st = {
     menu = nil, -- nil | "audio" | "sub" | "quality"
 }
 local hit = {}
+local upnext = nil -- { title = "S4 E8 · Name" } while the Up Next card is shown
 
 -- ---------- helpers ----------
 
@@ -272,18 +273,51 @@ end
 
 -- ---------- drawing ----------
 
+-- Up Next card: bottom right, above the controls when they are shown.
+local function draw_upnext(ev, w, h, S, bars)
+    if not upnext or st.menu then return end
+    local white = "#FFFFFF"
+    local cw, ch = 460 * S, 172 * S
+    local x1 = w - 32 * S
+    local y1 = bars and (h - 214 * S) or (h - 40 * S)
+    local x0, y0 = x1 - cw, y1 - ch
+    ev[#ev + 1] = fill(rrect(x0, y0, x1, y1, 18 * S), "#101418", 0.9)
+    local pos = mp.get_property_number("time-pos") or 0
+    local dur = mp.get_property_number("duration") or 0
+    local left = math.max(0, math.ceil(dur - pos))
+    ev[#ev + 1] = text(x0 + 26 * S, y0 + 34 * S, 4, 16 * S, ACCENT, true, "UP NEXT")
+    local t = upnext.title
+    if #t > 40 then t = t:sub(1, 38) .. "…" end
+    ev[#ev + 1] = text(x0 + 26 * S, y0 + 70 * S, 4, 23 * S, white, true, esc(t))
+    -- countdown bar
+    local frac = math.max(0, math.min(1, 1 - left / math.max(1, upnext.lead)))
+    ev[#ev + 1] = fill(rrect(x0 + 26 * S, y0 + 98 * S, x1 - 26 * S, y0 + 102 * S, 2 * S), white, 0.2)
+    ev[#ev + 1] = fill(rrect(x0 + 26 * S, y0 + 98 * S, x0 + 26 * S + (cw - 52 * S) * frac, y0 + 102 * S, 2 * S), ACCENT)
+    local by = y0 + 136 * S
+    local play = { x0 = x0 + 22 * S, y0 = by - 24 * S, x1 = x0 + 250 * S, y1 = by + 24 * S }
+    ev[#ev + 1] = fill(rrect(play.x0, play.y0, play.x1, play.y1, 24 * S), ACCENT, hovered(play) and 1 or 0.9)
+    ev[#ev + 1] = text((play.x0 + play.x1) / 2, by, 5, 19 * S, white, true,
+        left > 0 and string.format("Play now · %ds", left) or "Playing…")
+    local cancel = { x0 = play.x1 + 14 * S, y0 = by - 24 * S, x1 = x1 - 22 * S, y1 = by + 24 * S }
+    if hovered(cancel) then ev[#ev + 1] = fill(rrect(cancel.x0, cancel.y0, cancel.x1, cancel.y1, 24 * S), white, 0.12) end
+    ev[#ev + 1] = text((cancel.x0 + cancel.x1) / 2, by, 5, 19 * S, white, true, "Cancel", 0.9)
+    hit.up_play, hit.up_cancel, hit.up_box = play, cancel, { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+end
+
 local function render()
     local w, h = mp.get_osd_size()
     if not w or w <= 0 or h <= 0 then return end
     ov.res_x, ov.res_y = w, h
     hit = { buttons = {}, menu = {}, seek = nil, top = math.huge, head = -1 }
+    local S = math.max(0.25, math.min(4, h / 760 * SCALE))
     if not st.visible then
-        ov.data = ""
+        local ev = {}
+        draw_upnext(ev, w, h, S, false)
+        ov.data = table.concat(ev, "\n")
         ov:update()
         return
     end
 
-    local S = math.max(0.25, math.min(4, h / 760 * SCALE))
     local pad = 32 * S
     local ev = {}
     local pos = mp.get_property_number("time-pos")
@@ -389,6 +423,7 @@ local function render()
         hit.menu_box = { x0 = mx0, y0 = my0, x1 = mx1, y1 = my1 }
     end
 
+    draw_upnext(ev, w, h, S, true)
     ov.data = table.concat(ev, "\n")
     ov:update()
 end
@@ -435,6 +470,19 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
     local m = mp.get_property_native("mouse-pos") or {}
     local x, y = m.x or st.mx, m.y or st.my
     if e.event == "down" then
+        if upnext and inside(hit.up_play, x, y) then
+            mp.commandv("script-message", "jellyxr-next")
+            upnext.title = "Loading…"
+            render()
+            return
+        elseif upnext and inside(hit.up_cancel, x, y) then
+            mp.commandv("script-message", "jellyxr-upnext-cancel")
+            upnext = nil
+            render()
+            return
+        elseif upnext and inside(hit.up_box, x, y) then
+            return
+        end
         if not st.visible then
             show(); render(); return
         end
@@ -537,5 +585,17 @@ mp.register_script_message("jellyxr-info", function(source, bitrate, audio)
     info.source = tonumber(source) or 0
     info.bitrate = tonumber(bitrate) or 0
     info.audio = (audio and utils.parse_json(audio)) or {}
+    render()
+end)
+
+-- From JellyXR: show / hide the Up Next card.
+mp.register_script_message("jellyxr-upnext", function(title)
+    local pos = mp.get_property_number("time-pos") or 0
+    local dur = mp.get_property_number("duration") or 0
+    upnext = { title = title or "", lead = math.max(1, dur - pos) }
+    render()
+end)
+mp.register_script_message("jellyxr-upnext-hide", function()
+    upnext = nil
     render()
 end)

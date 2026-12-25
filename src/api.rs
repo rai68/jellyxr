@@ -259,18 +259,18 @@ impl Item {
             _ => "Episode".into(),
         })
     }
+    /// "Series S1 E2 – Name" for episodes, else the name.
+    pub fn full_title(&self) -> String {
+        match (&self.series_name, self.ep_code()) {
+            (Some(s), Some(c)) => format!("{s} {c} – {}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
     pub fn media_source(&self) -> Option<&MediaSource> {
         self.media_sources.as_ref().and_then(|v| v.first())
     }
 
-    pub fn media_source_id(&self) -> String {
-        self.media_sources
-            .as_ref()
-            .and_then(|v| v.first())
-            .map(|m| m.id.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.id.clone())
-    }
 }
 
 #[derive(Deserialize)]
@@ -511,6 +511,39 @@ impl Api {
 
     pub fn item(&self, id: &str) -> Res<Item> {
         self.get_json(&format!("/Items/{}?userId={}", url_encode(id), self.user_id))
+    }
+
+    /// The episodes before and after `id` in the series (skipping missing ones).
+    pub fn adjacent(&self, series: &str, id: &str) -> Res<(Option<Item>, Option<Item>)> {
+        let list: ItemsResult = self.get_json(&format!(
+            "/Shows/{}/Episodes?userId={}&adjacentTo={}&isMissing=false&{}",
+            url_encode(series),
+            self.user_id,
+            url_encode(id),
+            Self::IMG
+        ))?;
+        let v = list.items;
+        let Some(i) = v.iter().position(|e| e.id == id) else { return Ok((None, None)) };
+        Ok((if i > 0 { v.get(i - 1).cloned() } else { None }, v.get(i + 1).cloned()))
+    }
+
+    /// Start of the credits in seconds, if the server has media segments for the item.
+    pub fn credits_start(&self, id: &str) -> Option<f64> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Seg {
+            start_ticks: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Segs {
+            #[serde(default)]
+            items: Vec<Seg>,
+        }
+        let s: Segs = self
+            .get_json(&format!("/MediaSegments/{}?includeSegmentTypes=Outro", url_encode(id)))
+            .ok()?;
+        s.items.first()?.start_ticks.map(|t| t as f64 / 1e7)
     }
 
     pub fn me(&self) -> Res<User> {
