@@ -29,8 +29,10 @@ pub struct Settings {
     pub cursor_style: String,
     pub cursor_color: String,
     pub cursor_size: i32,
-    /// mpv read-ahead buffer in MiB (the back buffer is a third of it).
-    pub buffer_mib: u32,
+    /// mpv read-ahead buffer in MiB (the back buffer is a third of it); 0 = Auto.
+    pub video_buffer: u32,
+    /// "low", "balanced" or "high": shifts the Auto buffer; Low also uses fewer decoder threads.
+    pub memory_mode: String,
 }
 
 impl Default for Settings {
@@ -48,7 +50,8 @@ impl Default for Settings {
             cursor_style: "dot".into(),
             cursor_color: "blue".into(),
             cursor_size: 28,
-            buffer_mib: 48,
+            video_buffer: 0,
+            memory_mode: "balanced".into(),
         }
     }
 }
@@ -67,13 +70,17 @@ pub const RENDERERS: &[(&str, &str)] = &[
     ("vulkan", "Vulkan"),
 ];
 
-/// (MiB, label) of the video buffer sizes.
+/// (MiB, label) of the video buffer sizes; 0 = Auto.
 pub const BUFFERS: &[(&str, &str)] = &[
+    ("0", "Auto (default)"),
     ("32", "Small · 32 MB"),
-    ("48", "Normal · 48 MB (default)"),
+    ("48", "Normal · 48 MB"),
     ("96", "Large · 96 MB"),
     ("192", "Huge · 192 MB"),
 ];
+
+pub const MEMORY_MODES: &[(&str, &str)] =
+    &[("low", "Low"), ("balanced", "Balanced (default)"), ("high", "High")];
 
 pub const HWDEC: &[(&str, &str)] = &[("no", "Off — software decoding (default)"), ("auto-safe", "Auto (if available)")];
 
@@ -121,8 +128,27 @@ impl Settings {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
     }
 
+    /// Read-ahead buffer in MiB and why: a fixed choice, or Auto from where the
+    /// server is and the memory preference. May block briefly (DNS) for Auto.
+    pub fn buffer_plan(&self, server: &str) -> (u32, String) {
+        if self.video_buffer > 0 {
+            return (self.video_buffer.clamp(16, 256), "fixed".into());
+        }
+        let reach = crate::net::classify(server);
+        let near = reach == crate::net::Reach::Local;
+        let mib = match (self.memory_mode.as_str(), near) {
+            ("low", true) => 32,
+            ("low", false) => 64,
+            ("high", true) => 96,
+            ("high", false) => 192,
+            (_, true) => 48,
+            (_, false) => 96,
+        };
+        (mib, format!("Auto: {}, {} memory", reach.describe(), self.memory_mode))
+    }
+
     /// mpv options for decoding and video output.
-    pub fn mpv_args(&self) -> Vec<String> {
+    pub fn mpv_args(&self, server: &str) -> Vec<String> {
         if let Ok(s) = std::env::var("JELLYXR_MPV_ARGS") {
             if !s.trim().is_empty() {
                 return s.split_whitespace().map(String::from).collect();
@@ -136,9 +162,13 @@ impl Settings {
         };
         let mut a: Vec<String> = vo.iter().map(|s| s.to_string()).collect();
         a.push(format!("--hwdec={}", if self.hwdec.is_empty() { "no" } else { &self.hwdec }));
-        let buf = self.buffer_mib.clamp(16, 256);
+        let (buf, why) = self.buffer_plan(server);
+        eprintln!("jellyxr: video buffer {buf} MiB ({why})");
         a.push(format!("--demuxer-max-bytes={buf}MiB"));
         a.push(format!("--demuxer-max-back-bytes={}MiB", buf / 3));
+        if self.memory_mode == "low" {
+            a.push("--vd-lavc-threads=4".into());
+        }
         a.extend(self.mpv_extra.split_whitespace().map(String::from));
         a
     }

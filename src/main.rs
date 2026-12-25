@@ -4,6 +4,7 @@ mod api;
 mod config;
 mod cursor;
 mod images;
+mod net;
 mod player;
 mod settings;
 mod settings_page;
@@ -72,6 +73,10 @@ scale slider { min-width: 30px; min-height: 30px; border-radius: 999px; backgrou
 button.stop { background: #b3261e; color: #ffffff; }
 .video-page { background: #000000; }
 .qc-code { font-size: 80px; font-weight: 800; letter-spacing: 10px; color: #00a4dc; }
+.textcard { background-image: linear-gradient(135deg, #1f2a33 0%, #161a1f 100%); }
+.tc-series { font-size: 16px; font-weight: 700; color: #00a4dc; letter-spacing: 1px; }
+.tc-title { font-size: 24px; font-weight: 800; color: #ffffff; }
+.tc-code { font-size: 17px; font-weight: 600; color: #b8b8b8; }
 .avatar { border-radius: 999px; background: #00a4dc; color: #ffffff; font-weight: 800; font-size: 22px; }
 .avatar-big { font-size: 52px; }
 .backdrop-fade { background-image: linear-gradient(to bottom, rgba(16,16,16,0.25) 0%, rgba(16,16,16,0.55) 50%, #101010 100%); }
@@ -1029,6 +1034,42 @@ impl Ui {
         });
     }
 
+    /// Low memory mode: tiles show text instead of pictures.
+    fn text_only(&self) -> bool {
+        self.settings.borrow().memory_mode == "low"
+    }
+
+    /// Picture-free tile face: series name, a bigger title, and the episode number or year.
+    fn text_card(it: &Item) -> gtk::Box {
+        let b = gtk::Box::new(gtk::Orientation::Vertical, px(6));
+        b.set_valign(gtk::Align::Center);
+        b.set_margin_start(px(18));
+        b.set_margin_end(px(18));
+        let line = |text: &str, class: &str, lines: i32| {
+            let l = label(text, &[class]);
+            l.set_xalign(0.5);
+            l.set_justify(gtk::Justification::Center);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l.set_lines(lines);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l
+        };
+        let (top, title, bottom) = match it.kind.as_str() {
+            "Episode" => (it.series_name.clone(), it.name.clone(), it.ep_code()),
+            "Season" => (it.series_name.clone(), it.name.clone(), None),
+            _ => (None, it.name.clone(), it.production_year.map(|y| y.to_string())),
+        };
+        if let Some(t) = top {
+            b.append(&line(&t.to_uppercase(), "tc-series", 1));
+        }
+        b.append(&line(&title, "tc-title", 3));
+        if let Some(t) = bottom {
+            b.append(&line(&t, "tc-code", 1));
+        }
+        b
+    }
+
     fn image_box(self: &Rc<Self>, it: &Item, shape: Shape, fallback_text: &str) -> gtk::Overlay {
         let (w, h) = shape.size();
         let ov = gtk::Overlay::new();
@@ -1043,7 +1084,10 @@ impl Ui {
         pic.set_size_request(w, h);
         ov.set_child(Some(&pic));
         let spec = if shape.wide() { it.wide().or_else(|| it.poster()) } else { it.poster() };
-        if spec.is_none() {
+        if self.text_only() {
+            ov.add_css_class("textcard");
+            ov.add_overlay(&Self::text_card(it));
+        } else if spec.is_none() {
             let l = gtk::Label::new(Some(fallback_text));
             l.add_css_class("noimg");
             l.set_wrap(true);
@@ -1052,7 +1096,9 @@ impl Ui {
             l.set_margin_end(12);
             ov.add_overlay(&l);
         }
-        self.load_image(&pic, spec, w, h);
+        if !self.text_only() {
+            self.load_image(&pic, spec, w, h);
+        }
         if let Some(p) = it.progress() {
             let pb = gtk::ProgressBar::new();
             pb.add_css_class("tile-progress");
@@ -1082,6 +1128,10 @@ impl Ui {
             (it.name.clone(), item_subtitle(it))
         };
         b.append(&self.image_box(it, shape, &title));
+        if self.text_only() {
+            // the card already shows the title, number and series
+            return b;
+        }
         let t = label(&title, &["tile-title"]);
         t.set_xalign(0.5);
         t.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1354,7 +1404,7 @@ impl Ui {
                     _ => None,
                 }
             });
-        let Some(spec) = spec else { return content.clone().upcast() };
+        let Some(spec) = spec.filter(|_| !self.text_only()) else { return content.clone().upcast() };
         let h = px(560);
         // fixed-height frame: the picture and the fade are overlays, so they never grow it
         let frame = gtk::Overlay::new();

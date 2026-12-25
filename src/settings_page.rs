@@ -417,19 +417,59 @@ impl Ui {
             }),
             true,
         );
+        // what Auto would pick right now (DNS may block: work it out off the UI thread)
+        let auto_now = label("", &["setting-help"]);
+        auto_now.set_wrap(true);
+        let refresh_auto: Rc<dyn Fn()> = {
+            let (weak, auto_now) = (Rc::downgrade(self), auto_now.clone());
+            Rc::new(move || {
+                let Some(u) = weak.upgrade() else { return };
+                let (s, server, l) = (u.settings.borrow().clone(), u.api().server, auto_now.clone());
+                glib::spawn_future_local(async move {
+                    if let Ok((mib, why)) = gio::spawn_blocking(move || s.buffer_plan(&server)).await {
+                        l.set_text(&format!("Next video: {mib} MB ahead + {} MB behind ({why}).", mib / 3));
+                    }
+                });
+            })
+        };
         let weak = Rc::downgrade(self);
+        let r2 = refresh_auto.clone();
         row(
             &card,
             "Video buffer",
             "How much video mpv downloads ahead (plus a third of that behind, for quick rewinds). \
-             Larger is smoother on bad Wi-Fi but uses more memory. Applies to the next video.",
-            &choice(&opts(settings::BUFFERS), &cur.buffer_mib.to_string(), move |id| {
+             Auto uses a small buffer when the server is on your home network, and a bigger one \
+             over a VPN or the internet.",
+            &choice(&opts(settings::BUFFERS), &cur.video_buffer.to_string(), move |id| {
                 if let Some(u) = weak.upgrade() {
-                    u.change(|s| s.buffer_mib = id.parse().unwrap_or(48));
+                    u.change(|s| s.video_buffer = id.parse().unwrap_or(0));
+                    r2();
                 }
             }),
             true,
         );
+        let weak = Rc::downgrade(self);
+        let r2 = refresh_auto.clone();
+        row(
+            &card,
+            "Memory use",
+            "Low hides all poster, episode and backdrop pictures (tiles show the title, \
+             episode number and series instead), and uses a smaller Auto buffer and fewer \
+             decoder threads. High uses a bigger Auto buffer. A fixed buffer size above is not changed.",
+            &choice(&opts(settings::MEMORY_MODES), &cur.memory_mode, move |id| {
+                if let Some(u) = weak.upgrade() {
+                    let was_low = u.text_only();
+                    u.change(|s| s.memory_mode = id.to_string());
+                    if was_low != u.text_only() {
+                        u.apply_ui_scale(UI_SCALE.load(Ordering::Relaxed)); // rebuilds the pages below
+                    }
+                    r2();
+                }
+            }),
+            true,
+        );
+        card.append(&auto_now);
+        refresh_auto();
         let extra = gtk::Entry::new();
         extra.set_text(&cur.mpv_extra);
         extra.set_placeholder_text(Some("e.g. --deband=yes --video-sync=display-resample"));

@@ -174,7 +174,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         cmd.arg("--env=DISABLE_GAMESCOPE_WSI=1");
     }
     cmd.arg(MPV_APP)
-        .args(r.settings.mpv_args())
+        .args(r.settings.mpv_args(&r.api.server))
         .arg(format!("--input-ipc-server={}", sock.display()))
         .arg("--idle=once")
         .arg("--force-window=yes")

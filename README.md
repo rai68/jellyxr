@@ -111,7 +111,19 @@ Measured (PSS) in a scripted session against a real server:
 
 During playback mpv is a separate process. For 1080p H.264 (14 Mbps, software decoding)
 it used ~255 MB PSS with a 96 MB read-ahead buffer and ~195 MB with the default 48 MB
-buffer (Settings → Advanced → Video buffer). In the headset the whole mpv process,
+buffer (Settings → Advanced → Video buffer).
+
+**Video buffer: Auto** (default) picks the size each time a video starts, from how the
+server is reached and the **Memory use** setting:
+
+| | Low | Balanced | High |
+|---|---|---|---|
+| Home network (private address, direct) | 32 MB | 48 MB | 96 MB |
+| VPN (tunnel interface, Tailscale) or internet | 64 MB | 96 MB | 192 MB |
+
+A fixed size (Small / Normal / Large / Huge) ignores both. **Low** memory also hides all
+pictures (tiles show title, episode number and series), uses 4 decoder threads, and
+measured ~26 MB on Home and ~44 MB in a scrolled 165-movie library (vs ~31 / ~62). In the headset the whole mpv process,
 including GPU buffers, used ~350 MB with the old 96 MB buffer.
 
 ## License
