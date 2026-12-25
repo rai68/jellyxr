@@ -1068,16 +1068,28 @@ impl Ui {
     }
 
     /// Ask the server to forget the position (removes it from Continue Watching everywhere).
-    fn remove_from_resume(self: &Rc<Self>, it: &Item) {
+    /// `done` runs on success (it updates the page in place, without reloading).
+    fn remove_from_resume(self: &Rc<Self>, it: &Item, done: impl FnOnce(&Rc<Ui>) + 'static) {
         let api = self.api();
         let (id, name) = (it.id.clone(), it.series_name.clone().unwrap_or_else(|| it.name.clone()));
         self.run(
             move || api.clear_resume(&id),
             move |ui, _| {
                 ui.toast(&format!("Removed “{name}” from Continue Watching"));
-                ui.reload_all();
+                done(ui);
             },
         );
+    }
+
+    /// Reload every page except the visible one (it was already updated in place).
+    fn reload_below(&self) {
+        let rs: Vec<Rc<dyn Fn()>> = {
+            let h = self.history.borrow();
+            h.iter().take(h.len().saturating_sub(1)).filter_map(|e| e.reload.clone()).collect()
+        };
+        for r in rs {
+            r();
+        }
     }
 
     /// `removable`: each tile gets an × (shown on hover) that removes it from Continue Watching.
@@ -1090,7 +1102,8 @@ impl Ui {
         fb.set_row_spacing(6);
         fb.set_column_spacing(6);
         fb.set_valign(gtk::Align::Start);
-        for it in &items {
+        let items = Rc::new(RefCell::new(items));
+        for it in items.borrow().iter() {
             let tile = self.tile(it, shape);
             if removable {
                 let ov = gtk::Overlay::new();
@@ -1100,11 +1113,37 @@ impl Ui {
                 x.set_tooltip_text(Some("Remove from Continue Watching"));
                 x.set_halign(gtk::Align::Start);
                 x.set_valign(gtk::Align::Start);
-                let (weak, it2) = (Rc::downgrade(self), it.clone());
-                x.connect_clicked(move |_| {
-                    if let Some(u) = weak.upgrade() {
-                        u.remove_from_resume(&it2);
-                    }
+                let (weak, it2, fbw, ovw, list) =
+                    (Rc::downgrade(self), it.clone(), fb.downgrade(), ov.downgrade(), items.clone());
+                x.connect_clicked(move |x| {
+                    let Some(u) = weak.upgrade() else { return };
+                    x.set_sensitive(false);
+                    let (fbw, ovw, list, id) = (fbw.clone(), ovw.clone(), list.clone(), it2.id.clone());
+                    u.remove_from_resume(&it2, move |ui| {
+                        ui.reload_below();
+                        let (Some(fb), Some(ov)) = (fbw.upgrade(), ovw.upgrade()) else { return };
+                        let Some(child) = ov.parent() else { return };
+                        // fade the tile out, then drop it; the rest reflow into its place
+                        let step = Rc::new(Cell::new(0));
+                        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                            let n = step.get() + 1;
+                            step.set(n);
+                            child.set_opacity(1.0 - n as f64 / 12.0);
+                            if n < 12 {
+                                return glib::ControlFlow::Continue;
+                            }
+                            fb.remove(&child);
+                            list.borrow_mut().retain(|i| i.id != id);
+                            if list.borrow().is_empty() {
+                                // last one: hide the section and its heading
+                                if let Some(h) = fb.prev_sibling() {
+                                    h.set_visible(false);
+                                }
+                                fb.set_visible(false);
+                            }
+                            glib::ControlFlow::Break
+                        });
+                    });
                 });
                 ov.add_overlay(&x);
                 fb.insert(&ov, -1);
@@ -1113,10 +1152,10 @@ impl Ui {
             }
         }
         let weak = Rc::downgrade(self);
-        let items = Rc::new(items);
         fb.connect_child_activated(move |_, child| {
-            if let (Some(ui), Some(it)) = (weak.upgrade(), items.get(child.index() as usize)) {
-                ui.open_item(it);
+            let it = items.borrow().get(child.index() as usize).cloned();
+            if let (Some(ui), Some(it)) = (weak.upgrade(), it) {
+                ui.open_item(&it);
             }
         });
         fb
@@ -1503,7 +1542,8 @@ impl Ui {
                             false,
                             Box::new(move || {
                                 if let Some(u) = w2.upgrade() {
-                                    u.remove_from_resume(&it2);
+                                    // the resume button no longer applies: refresh this page too
+                                    u.remove_from_resume(&it2, |u| u.reload_all());
                                 }
                             }),
                         );
