@@ -302,6 +302,8 @@ struct Entry {
     title: String,
     reload: Option<Rc<dyn Fn()>>,
     focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    /// Previous / next episode (id, name) for the header buttons on an episode page.
+    nav: RefCell<(Option<(String, String)>, Option<(String, String)>)>,
 }
 
 struct Ui {
@@ -315,6 +317,8 @@ struct Ui {
     back_btn: gtk::Button,
     home_btn: gtk::Button,
     profile_btn: gtk::Button,
+    prev_btn: gtk::Button,
+    next_btn: gtk::Button,
     profile_initial: gtk::Label,
     profile_pic: gtk::Picture,
     me: RefCell<Option<api::User>>,
@@ -373,10 +377,27 @@ impl Ui {
         let title = gtk::Label::new(Some("JellyXR"));
         title.add_css_class("hb-title");
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // previous / next episode, shown on episode pages
+        let prev_btn = icon_button("media-skip-backward-symbolic", "Previous");
+        prev_btn.set_tooltip_text(Some("Previous episode"));
+        let next_btn = gtk::Button::new();
+        {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.append(&gtk::Label::new(Some("Next")));
+            row.append(&gtk::Image::from_icon_name("media-skip-forward-symbolic"));
+            next_btn.set_child(Some(&row));
+        }
+        next_btn.set_tooltip_text(Some("Next episode"));
+        for b in [&prev_btn, &next_btn] {
+            b.add_css_class("hb-nav");
+            b.set_visible(false);
+        }
         header.pack_start(&back_btn);
         header.pack_start(&home_btn);
+        header.pack_start(&prev_btn);
         header.set_title_widget(Some(&title));
         header.pack_end(&profile_btn);
+        header.pack_end(&next_btn);
         window.set_titlebar(Some(&header));
 
         let stack = gtk::Stack::new();
@@ -459,6 +480,8 @@ impl Ui {
             back_btn,
             home_btn,
             profile_btn,
+            prev_btn,
+            next_btn,
             profile_initial,
             profile_pic,
             me: RefCell::new(None),
@@ -503,6 +526,19 @@ impl Ui {
             }
         });
         let w = Rc::downgrade(&ui);
+        for (b, is_next) in [(ui.prev_btn.clone(), false), (ui.next_btn.clone(), true)] {
+            let weak = Rc::downgrade(&ui);
+            b.connect_clicked(move |_| {
+                let Some(u) = weak.upgrade() else { return };
+                let target = u.history.borrow().last().and_then(|e| {
+                    let n = e.nav.borrow();
+                    if is_next { n.1.clone() } else { n.0.clone() }
+                });
+                if let Some((id, name)) = target {
+                    u.swap_details(id, name);
+                }
+            });
+        }
         ui.profile_btn.connect_clicked(move |_| {
             if let Some(u) = w.upgrade() {
                 u.open_settings();
@@ -576,6 +612,15 @@ impl Ui {
         self.home_btn.set_visible(logged_in && h.len() > 1);
         let in_settings = h.last().map(|e| e.title == "Settings").unwrap_or(false);
         self.profile_btn.set_visible(logged_in && !in_settings);
+        let (prev, next) = h.last().map(|e| e.nav.borrow().clone()).unwrap_or((None, None));
+        self.prev_btn.set_visible(prev.is_some());
+        self.next_btn.set_visible(next.is_some());
+        if let Some((_, n)) = &prev {
+            self.prev_btn.set_tooltip_text(Some(&format!("Previous episode: {n}")));
+        }
+        if let Some((_, n)) = &next {
+            self.next_btn.set_tooltip_text(Some(&format!("Next episode: {n}")));
+        }
         let t = h.last().map(|e| e.title.clone()).unwrap_or_default();
         self.title.set_text(if t.is_empty() { "JellyXR" } else { &t });
         let wt = if t.is_empty() { "JellyXR".to_string() } else { format!("{t} — JellyXR") };
@@ -597,6 +642,7 @@ impl Ui {
             title: title.to_string(),
             reload,
             focus: RefCell::new(None),
+            nav: RefCell::new((None, None)),
         });
         self.update_header();
     }
@@ -1656,22 +1702,16 @@ impl Ui {
                             }),
                         );
                     }
-                    // previous / next episode: open its page in place of this one
-                    let nav = gtk::Box::new(gtk::Orientation::Horizontal, px(14));
-                    for (ep, text) in [(prev, "‹  Previous episode"), (next, "Next episode  ›")] {
-                        let Some(ep) = ep else { continue };
-                        let w2 = w.clone();
-                        mk(
-                            &nav,
-                            text,
-                            false,
-                            Box::new(move || {
-                                if let Some(u) = w2.upgrade() {
-                                    u.swap_details(ep.id.clone(), ep.name.clone());
-                                }
-                            }),
-                        );
+                    // previous / next episode go in the header bar
+                    if let Some(e) = ui
+                        .history
+                        .borrow()
+                        .iter()
+                        .find(|e| ui.stack.child_by_name(&e.name).as_ref() == Some(page.upcast_ref()))
+                    {
+                        *e.nav.borrow_mut() = (prev.map(|p| (p.id, p.name)), next.map(|n| (n.id, n.name)));
                     }
+                    ui.update_header();
                     if let (Some(sid), Some(sname)) = (it.series_id.clone(), it.series_name.clone()) {
                         let w2 = w.clone();
                         mk(
@@ -1687,9 +1727,6 @@ impl Ui {
                     }
                     info.append(&buttons);
                     info.append(&buttons2);
-                    if nav.first_child().is_some() {
-                        info.append(&nav);
-                    }
                     v.append(&head);
                     page.append(&scrolled(&ui.with_backdrop(&it, &v)));
                     if ui.is_top(&page) {

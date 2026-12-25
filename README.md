@@ -141,5 +141,6 @@ start if your server marks them (Jellyfin media segments). **Countdown** (5–30
 starts; it follows the video, so pausing pauses it, and if the episode ends first the next one
 starts then. Autoplay can be switched off there.
 
-An episode's page has **Previous episode** and **Next episode** buttons. They replace the page
-in place, so Back still returns to where you came from.
+On an episode's page the top bar has **Previous** (after Home) and **Next** (before the profile
+picture). They replace the page in place, so Back still returns to where you came from, and they
+hide at the first or last episode.
