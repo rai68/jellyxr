@@ -5,8 +5,7 @@ for the Steam Frame (SteamOS, ARM64, gamescope). It uses plain **GTK4** widgets
 (Rust + gtk4-rs). There is **no web engine** (no Chromium, Electron or QtWebEngine),
 and playback uses **mpv** as a hidden engine.
 
-- About **50 MB PSS / 80 MB RSS** while idle on the home screen with posters loaded
-  (measured on the Steam Frame, see *Memory* below).
+- About **30–55 MB PSS** while browsing (see *Memory* below).
 - Big, dark, laser-pointer-friendly UI. Everything works without a keyboard.
 
 ## Features
@@ -98,9 +97,22 @@ Environment overrides:
 
 GTK's GPU renderers cost a lot on this GPU: Vulkan 217 MB RSS, GL 156 MB. JellyXR uses
 the software (cairo) renderer and `GDK_DISABLE=gl,vulkan`, so the GPU drivers are never
-loaded, and it limits glibc to 2 malloc arenas. This mostly-static UI doesn't need GPU
-drawing. During playback, mpv is a separate process that uses about 375 MB RSS for 1080p
-H.264, including its 96 MB read-ahead cache.
+loaded. It limits glibc to 2 malloc arenas and returns freed memory to the system
+(`malloc_trim`) after a page closes, so it does not stay at its peak.
+
+Measured (PSS) in a scripted session against a real server:
+
+| Situation | JellyXR |
+|---|---|
+| Home, idle | ~31 MB |
+| Library grid, 165 posters scrolled | ~62 MB (peak) |
+| Settings page open | ~51 MB |
+| Back on Home afterwards | ~35 MB |
+
+During playback mpv is a separate process. For 1080p H.264 (14 Mbps, software decoding)
+it used ~255 MB PSS with a 96 MB read-ahead buffer and ~195 MB with the default 48 MB
+buffer (Settings → Advanced → Video buffer). In the headset the whole mpv process,
+including GPU buffers, used ~350 MB with the old 96 MB buffer.
 
 ## License
 

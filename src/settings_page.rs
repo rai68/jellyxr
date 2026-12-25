@@ -417,6 +417,19 @@ impl Ui {
             }),
             true,
         );
+        let weak = Rc::downgrade(self);
+        row(
+            &card,
+            "Video buffer",
+            "How much video mpv downloads ahead (plus a third of that behind, for quick rewinds). \
+             Larger is smoother on bad Wi-Fi but uses more memory. Applies to the next video.",
+            &choice(&opts(settings::BUFFERS), &cur.buffer_mib.to_string(), move |id| {
+                if let Some(u) = weak.upgrade() {
+                    u.change(|s| s.buffer_mib = id.parse().unwrap_or(48));
+                }
+            }),
+            true,
+        );
         let extra = gtk::Entry::new();
         extra.set_text(&cur.mpv_extra);
         extra.set_placeholder_text(Some("e.g. --deband=yes --video-sync=display-resample"));

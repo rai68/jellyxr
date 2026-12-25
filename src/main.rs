@@ -140,6 +140,21 @@ fn scaled_css() -> String {
     out
 }
 
+/// Give freed heap memory back to the system. glibc keeps it reserved
+/// otherwise, so the app would stay at its peak after closing a big page.
+fn trim_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc call, no arguments to get wrong; safe from any thread.
+    unsafe { malloc_trim(0) };
+}
+
+/// Trim shortly after a page closes, once its widgets and images are freed.
+fn trim_memory_soon() {
+    glib::timeout_add_local_once(std::time::Duration::from_millis(1500), trim_memory);
+}
+
 /// Set when the user asks for a restart (e.g. after changing the renderer).
 static RESTART: AtomicBool = AtomicBool::new(false);
 
@@ -611,6 +626,7 @@ impl Ui {
         if let Some(c) = self.stack.child_by_name(&old) {
             self.stack.remove(&c);
         }
+        trim_memory_soon();
         self.update_header();
         match focus {
             Some(f) if f.root().is_some() => {
@@ -627,6 +643,7 @@ impl Ui {
                 self.stack.remove(&c);
             }
         }
+        trim_memory_soon();
     }
 
     fn go_home(&self) {
@@ -673,6 +690,7 @@ impl Ui {
         let reload: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(ui) = weak.upgrade() {
                 clear(&p);
+                trim_memory_soon();
                 let l = label("Loading…", &["dim", "h2"]);
                 l.set_halign(gtk::Align::Center);
                 l.set_valign(gtk::Align::Center);
@@ -1755,6 +1773,7 @@ impl Ui {
                 Err(_) => ui.toast("Playback thread crashed"),
             }
             ui.reload_all();
+            trim_memory_soon();
         });
     }
 }

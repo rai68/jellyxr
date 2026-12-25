@@ -29,6 +29,8 @@ pub struct Settings {
     pub cursor_style: String,
     pub cursor_color: String,
     pub cursor_size: i32,
+    /// mpv read-ahead buffer in MiB (the back buffer is a third of it).
+    pub buffer_mib: u32,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             cursor_style: "dot".into(),
             cursor_color: "blue".into(),
             cursor_size: 28,
+            buffer_mib: 48,
         }
     }
 }
@@ -62,6 +65,14 @@ pub const RENDERERS: &[(&str, &str)] = &[
     ("cairo", "Software — lowest memory (default)"),
     ("gl", "OpenGL"),
     ("vulkan", "Vulkan"),
+];
+
+/// (MiB, label) of the video buffer sizes.
+pub const BUFFERS: &[(&str, &str)] = &[
+    ("32", "Small · 32 MB"),
+    ("48", "Normal · 48 MB (default)"),
+    ("96", "Large · 96 MB"),
+    ("192", "Huge · 192 MB"),
 ];
 
 pub const HWDEC: &[(&str, &str)] = &[("no", "Off — software decoding (default)"), ("auto-safe", "Auto (if available)")];
@@ -125,8 +136,9 @@ impl Settings {
         };
         let mut a: Vec<String> = vo.iter().map(|s| s.to_string()).collect();
         a.push(format!("--hwdec={}", if self.hwdec.is_empty() { "no" } else { &self.hwdec }));
-        a.push("--demuxer-max-bytes=96MiB".into());
-        a.push("--demuxer-max-back-bytes=32MiB".into());
+        let buf = self.buffer_mib.clamp(16, 256);
+        a.push(format!("--demuxer-max-bytes={buf}MiB"));
+        a.push(format!("--demuxer-max-back-bytes={}MiB", buf / 3));
         a.extend(self.mpv_extra.split_whitespace().map(String::from));
         a
     }
