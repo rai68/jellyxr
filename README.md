@@ -56,6 +56,10 @@ Tap your avatar (top right) for the profile page:
 - **Debug**: mpv playback statistics overlay; versions and live memory use.
 - **Sign out**.
 
+To drop something from Continue Watching, point at its tile and tap the × in the
+corner, or use "Remove from Continue Watching" on its page. This clears the saved
+position on the server, so it disappears in every Jellyfin app.
+
 Settings live in `~/.config/jellyxr/settings.json` (no secrets). In the player, the
 ⚙ icon switches quality on the fly; while transcoding, the speaker list shows the
 file's audio tracks and text subtitles are added from the server.

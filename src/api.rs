@@ -566,6 +566,15 @@ impl Api {
         ));
     }
 
+    /// Forget the saved position, so the item leaves Continue Watching in every Jellyfin app.
+    pub fn clear_resume(&self, id: &str) -> Res<()> {
+        self.post(
+            &format!("/UserItems/{}/UserData?userId={}", url_encode(id), self.user_id),
+            Some(&serde_json::json!({ "PlaybackPositionTicks": 0 })),
+        )
+        .map(|_| ())
+    }
+
     pub fn set_played(&self, id: &str, played: bool) -> Res<()> {
         let p = format!("/UserPlayedItems/{}?userId={}", url_encode(id), self.user_id);
         if played { self.post(&p, None) } else { self.delete(&p) }.map(|_| ())

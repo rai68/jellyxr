@@ -84,6 +84,11 @@ switch { min-width: 72px; min-height: 38px; border-radius: 999px; background: rg
 switch:checked { background: #00a4dc; }
 switch slider { min-width: 34px; min-height: 34px; border-radius: 999px; background: #ffffff; margin: 2px; }
 .seg button { min-height: 50px; padding: 0 20px; font-size: 18px; }
+button.tile-x { min-width: 48px; min-height: 48px; padding: 0; margin: 8px; border-radius: 999px;
+                background: rgba(0,0,0,0.6); color: #ffffff; opacity: 0; }
+button.tile-x image { -gtk-icon-size: 22px; }
+button.tile-x:hover { background: #d23a30; }
+flowboxchild:hover button.tile-x { opacity: 1; }
 "#;
 
 /// Interface scale in percent (Settings → Interface).
@@ -1059,6 +1064,24 @@ impl Ui {
 
     /// A wrapping block of tiles (small lists: home sections, seasons).
     fn flow(self: &Rc<Self>, items: Vec<Item>, shape: Shape) -> gtk::FlowBox {
+        self.flow_with(items, shape, false)
+    }
+
+    /// Ask the server to forget the position (removes it from Continue Watching everywhere).
+    fn remove_from_resume(self: &Rc<Self>, it: &Item) {
+        let api = self.api();
+        let (id, name) = (it.id.clone(), it.series_name.clone().unwrap_or_else(|| it.name.clone()));
+        self.run(
+            move || api.clear_resume(&id),
+            move |ui, _| {
+                ui.toast(&format!("Removed “{name}” from Continue Watching"));
+                ui.reload_all();
+            },
+        );
+    }
+
+    /// `removable`: each tile gets an × (shown on hover) that removes it from Continue Watching.
+    fn flow_with(self: &Rc<Self>, items: Vec<Item>, shape: Shape, removable: bool) -> gtk::FlowBox {
         let fb = gtk::FlowBox::new();
         fb.set_selection_mode(gtk::SelectionMode::None);
         fb.set_activate_on_single_click(true);
@@ -1068,7 +1091,26 @@ impl Ui {
         fb.set_column_spacing(6);
         fb.set_valign(gtk::Align::Start);
         for it in &items {
-            fb.insert(&self.tile(it, shape), -1);
+            let tile = self.tile(it, shape);
+            if removable {
+                let ov = gtk::Overlay::new();
+                ov.set_child(Some(&tile));
+                let x = gtk::Button::from_icon_name("window-close-symbolic");
+                x.add_css_class("tile-x");
+                x.set_tooltip_text(Some("Remove from Continue Watching"));
+                x.set_halign(gtk::Align::Start);
+                x.set_valign(gtk::Align::Start);
+                let (weak, it2) = (Rc::downgrade(self), it.clone());
+                x.connect_clicked(move |_| {
+                    if let Some(u) = weak.upgrade() {
+                        u.remove_from_resume(&it2);
+                    }
+                });
+                ov.add_overlay(&x);
+                fb.insert(&ov, -1);
+            } else {
+                fb.insert(&tile, -1);
+            }
         }
         let weak = Rc::downgrade(self);
         let items = Rc::new(items);
@@ -1158,7 +1200,7 @@ impl Ui {
                         }
                         any = true;
                         v.append(&label(title, &["h2"]));
-                        v.append(&ui.flow(items, Shape::Wide));
+                        v.append(&ui.flow_with(items, Shape::Wide, title == "Continue Watching"));
                     }
                     if !any {
                         v.append(&label("Nothing here yet — the server returned no libraries.", &["dim"]));
@@ -1450,6 +1492,19 @@ impl Ui {
                                 let api = u.api();
                                 let id = it2.id.clone();
                                 u.run(move || api.set_played(&id, !played), |u, _| u.reload_all());
+                            }),
+                        );
+                    }
+                    if resume > 1.0 {
+                        let (w2, it2) = (w.clone(), it.clone());
+                        mk(
+                            &buttons2,
+                            "Remove from Continue Watching",
+                            false,
+                            Box::new(move || {
+                                if let Some(u) = w2.upgrade() {
+                                    u.remove_from_resume(&it2);
+                                }
                             }),
                         );
                     }
