@@ -1324,10 +1324,23 @@ impl Ui {
 fn main() -> glib::ExitCode {
     // The software renderer uses ~40 MB less RAM than GL/Vulkan on the Adreno
     // (driver mappings), and this UI is mostly static. Override with GSK_RENDERER=gl.
+    // With the software renderer GTK still loads the Vulkan/GL drivers unless told
+    // not to (~60 MB on this GPU). Fewer malloc arenas for the worker threads too.
     if std::env::var_os("GSK_RENDERER").is_none() {
         // SAFETY: called before GTK or any other thread starts.
-        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "cairo");
+            if std::env::var_os("GDK_DISABLE").is_none() {
+                std::env::set_var("GDK_DISABLE", "gl,vulkan");
+            }
+        }
     }
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_ARENA_MAX: i32 = -8;
+    // SAFETY: glibc mallopt, called before other threads exist.
+    unsafe { mallopt(M_ARENA_MAX, 2) };
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("JellyXR");
     let app = gtk::Application::builder().application_id(APP_ID).build();
