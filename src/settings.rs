@@ -25,6 +25,10 @@ pub struct Settings {
     pub player_scale: u32,
     /// Show mpv's playback statistics overlay.
     pub show_stats: bool,
+    /// Pointer: style ("dot", "ring", "arrow", "system"), colour id, size in px.
+    pub cursor_style: String,
+    pub cursor_color: String,
+    pub cursor_size: i32,
 }
 
 impl Default for Settings {
@@ -39,6 +43,9 @@ impl Default for Settings {
             ui_scale: 100,
             player_scale: 100,
             show_stats: false,
+            cursor_style: "dot".into(),
+            cursor_color: "blue".into(),
+            cursor_size: 28,
         }
     }
 }

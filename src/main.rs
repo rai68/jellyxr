@@ -2,6 +2,7 @@
 
 mod api;
 mod config;
+mod cursor;
 mod images;
 mod player;
 mod settings;
@@ -84,6 +85,15 @@ switch { min-width: 72px; min-height: 38px; border-radius: 999px; background: rg
 switch:checked { background: #00a4dc; }
 switch slider { min-width: 34px; min-height: 34px; border-radius: 999px; background: #ffffff; margin: 2px; }
 .seg button { min-height: 50px; padding: 0 20px; font-size: 18px; }
+.seg button.swatch { min-width: 50px; min-height: 50px; padding: 0; border-radius: 999px; border: 3px solid transparent; }
+.seg button.swatch:checked { border-color: #ffffff; }
+.sw-blue { background: #00A4DC; } .sw-white { background: #FFFFFF; } .sw-pink { background: #FF4FA3; }
+.sw-purple { background: #A970FF; } .sw-green { background: #3DDC84; } .sw-yellow { background: #FFD23F; }
+.sw-orange { background: #FF8A3D; } .sw-red { background: #FF5252; }
+.sw-blue:hover, .sw-blue:checked { background: #00A4DC; } .sw-white:hover, .sw-white:checked { background: #FFFFFF; }
+.sw-pink:hover, .sw-pink:checked { background: #FF4FA3; } .sw-purple:hover, .sw-purple:checked { background: #A970FF; }
+.sw-green:hover, .sw-green:checked { background: #3DDC84; } .sw-yellow:hover, .sw-yellow:checked { background: #FFD23F; }
+.sw-orange:hover, .sw-orange:checked { background: #FF8A3D; } .sw-red:hover, .sw-red:checked { background: #FF5252; }
 button.tile-x { min-width: 48px; min-height: 48px; padding: 0; margin: 8px; border-radius: 999px;
                 background: rgba(0,0,0,0.6); color: #ffffff; opacity: 0; }
 button.tile-x image { -gtk-icon-size: 22px; }
@@ -507,6 +517,7 @@ impl Ui {
         });
         ui.window.add_controller(mouse_back);
 
+        ui.apply_cursor();
         let cfg = config::Config::load();
         if cfg.logged_in() {
             *ui.api.borrow_mut() = Some(Api::new(&cfg.server, &cfg.token, &cfg.user_id));
@@ -523,6 +534,13 @@ impl Ui {
             keep.borrow_mut().take();
             glib::Propagation::Proceed
         });
+    }
+
+    /// Set JellyXR's pointer on the window (child widgets and the video inherit it).
+    fn apply_cursor(&self) {
+        let s = self.settings.borrow();
+        let c = cursor::make(&s.cursor_style, &s.cursor_color, s.cursor_size);
+        self.window.set_cursor(c.as_ref());
     }
 
     fn api(&self) -> Api {

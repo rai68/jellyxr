@@ -1,6 +1,7 @@
 //! Profile & Settings page: account, interface scale, playback, advanced
 //! (renderer / video output / mpv options), debug info, sign out.
 
+use crate::cursor;
 use crate::settings::{self, Settings};
 use crate::{RESTART, UI_SCALE, Ui, avatar, images, label, padded_vbox, px, scaled_css, scrolled};
 use gtk::prelude::*;
@@ -249,6 +250,83 @@ impl Ui {
             "Player controls size",
             "Size of the controls over the video. Applies to the next video.",
             &self.scale_control(cur.player_scale, |u, pct| u.change(|s| s.player_scale = pct)),
+            true,
+        );
+
+        // ---- cursor ----
+        let card = section(&v, "POINTER");
+        let style_row = gtk::FlowBox::new();
+        style_row.add_css_class("seg");
+        style_row.set_selection_mode(gtk::SelectionMode::None);
+        style_row.set_max_children_per_line(8);
+        style_row.set_hexpand(true);
+        let mut group: Option<gtk::ToggleButton> = None;
+        for (id, name) in cursor::STYLES {
+            // each option shows the pointer it gives
+            let b = gtk::ToggleButton::new();
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, px(10));
+            if *id != "system" {
+                let (tex, _, _) = cursor::texture(id, &cur.cursor_color, 24);
+                inner.append(&gtk::Picture::for_paintable(&tex));
+            }
+            inner.append(&gtk::Label::new(Some(name)));
+            b.set_child(Some(&inner));
+            b.set_active(*id == cur.cursor_style);
+            match &group {
+                Some(g) => b.set_group(Some(g)),
+                None => group = Some(b.clone()),
+            }
+            let weak = Rc::downgrade(self);
+            b.connect_toggled(move |b| {
+                if let (true, Some(u)) = (b.is_active(), weak.upgrade()) {
+                    u.change(|s| s.cursor_style = id.to_string());
+                    u.apply_cursor();
+                }
+            });
+            style_row.insert(&b, -1);
+        }
+        row(&card, "Style", "System uses the display's own pointer (an X in SteamOS).", &style_row, true);
+        let colors = gtk::FlowBox::new();
+        colors.add_css_class("seg");
+        colors.set_selection_mode(gtk::SelectionMode::None);
+        colors.set_max_children_per_line(10);
+        colors.set_homogeneous(false);
+        colors.set_halign(gtk::Align::Start);
+        colors.set_hexpand(false);
+        let mut group: Option<gtk::ToggleButton> = None;
+        for (id, name, _) in cursor::COLORS {
+            let b = gtk::ToggleButton::new();
+            b.add_css_class("swatch");
+            b.set_halign(gtk::Align::Start);
+            b.set_size_request(px(50), px(50));
+            b.add_css_class(&format!("sw-{id}"));
+            b.set_tooltip_text(Some(name));
+            b.set_active(*id == cur.cursor_color);
+            match &group {
+                Some(g) => b.set_group(Some(g)),
+                None => group = Some(b.clone()),
+            }
+            let weak = Rc::downgrade(self);
+            b.connect_toggled(move |b| {
+                if let (true, Some(u)) = (b.is_active(), weak.upgrade()) {
+                    u.change(|s| s.cursor_color = id.to_string());
+                    u.apply_cursor();
+                }
+            });
+            colors.insert(&b, -1);
+        }
+        row(&card, "Colour", "", &colors, true);
+        let weak = Rc::downgrade(self);
+        row(
+            &card,
+            "Size",
+            "",
+            &choice(&opts(cursor::SIZES), &cur.cursor_size.to_string(), move |id| {
+                if let Some(u) = weak.upgrade() {
+                    u.change(|s| s.cursor_size = id.parse().unwrap_or(28));
+                    u.apply_cursor();
+                }
+            }),
             true,
         );
 

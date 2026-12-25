@@ -53,6 +53,7 @@ Tap your avatar (top right) for the profile page:
   server transcodes), play inside JellyXR, hardware decoding.
 - **Advanced**: GTK renderer (software / OpenGL / Vulkan, needs a restart; there's a
   restart button), mpv video output, extra mpv options, poster cache, reset.
+- **Pointer**: dot, ring, arrow or the system pointer, in 8 colours and 3 sizes.
 - **Debug**: mpv playback statistics overlay; versions and live memory use.
 - **Sign out**.
 
