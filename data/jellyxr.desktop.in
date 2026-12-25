@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=JellyXR
+GenericName=Jellyfin Client
+Comment=Browse and play your Jellyfin library
+Exec=@BINDIR@/jellyxr
+Icon=io.github.jellyxr
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=jellyfin;media;video;
+StartupWMClass=io.github.jellyxr
+StartupNotify=true

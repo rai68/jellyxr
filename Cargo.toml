@@ -1,0 +1,18 @@
+[package]
+name = "jellyxr"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Jellyfin desktop client for VR desktops (GTK4, no web engine)"
+license = "MIT"
+
+[dependencies]
+async-channel = "2.5.0"
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+panic = "abort"

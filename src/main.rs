@@ -1,0 +1,1228 @@
+//! JellyXR: a lightweight Jellyfin client for VR desktops (plain GTK4, no web engine).
+
+mod api;
+mod config;
+mod images;
+mod player;
+
+use api::{Api, ApiError, Item};
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const APP_ID: &str = "io.github.jellyxr";
+
+const CSS: &str = r#"
+window, .page { background-color: #0f1216; color: #e8eaed; font-size: 20px; }
+headerbar { background: #171b21; min-height: 76px; padding: 4px 10px; box-shadow: none; border: none; }
+headerbar button { min-height: 60px; min-width: 60px; padding: 0 24px; font-size: 21px; font-weight: 600; }
+.hb-title { font-size: 22px; font-weight: 700; }
+button { min-height: 64px; padding: 0 30px; border-radius: 16px; font-size: 21px; font-weight: 600;
+         background: #262c35; color: #e8eaed; border: none; box-shadow: none; }
+button:hover { background: #343c48; }
+button.primary { background: #00a4dc; color: #00141d; }
+button.primary:hover { background: #33bdf0; }
+button:focus-visible, flowboxchild:focus-visible, gridview > child:focus-visible, row:focus-visible {
+    outline: 4px solid #00a4dc; outline-offset: 2px; }
+entry, passwordentry { min-height: 64px; font-size: 22px; padding: 0 18px; border-radius: 14px;
+         background: #1d222a; color: #fff; border: 2px solid #2c333d; }
+entry:focus-within, passwordentry:focus-within { border-color: #00a4dc; }
+.h1 { font-size: 40px; font-weight: 800; }
+.h2 { font-size: 28px; font-weight: 700; margin-top: 18px; }
+.dim { color: #9aa3ad; }
+.err { color: #ff8a80; }
+.overview { font-size: 20px; color: #c9ced4; }
+.tile-img { border-radius: 12px; background: #1d222a; }
+.tile-title { font-weight: 600; font-size: 19px; }
+.tile-sub { font-size: 16px; color: #9aa3ad; }
+.noimg { font-size: 18px; color: #6b747e; }
+flowbox, gridview, list { background: transparent; }
+flowboxchild, gridview > child { padding: 10px; border-radius: 18px; }
+flowboxchild:hover, gridview > child:hover, row:hover { background: #1f2630; }
+row { padding: 12px; border-radius: 18px; margin: 4px 0; }
+progressbar.tile-progress trough { min-height: 8px; background: rgba(0,0,0,0.65); border-radius: 0; }
+progressbar.tile-progress progress { min-height: 8px; background: #00a4dc; border-radius: 0; }
+.badge { background: #00a4dc; color: #00141d; border-radius: 999px; min-width: 36px; min-height: 36px;
+         margin: 8px; font-weight: 800; font-size: 20px; }
+scrollbar slider { min-width: 16px; min-height: 16px; border-radius: 8px; background: #48515c; }
+.toast { background: #2a313b; padding: 18px 30px; border-radius: 18px; margin: 28px; font-size: 21px; }
+.qc-code { font-size: 80px; font-weight: 800; letter-spacing: 10px; color: #00a4dc; }
+"#;
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Poster,
+    Wide,
+    Row,
+    BigPoster,
+    BigWide,
+}
+
+impl Shape {
+    fn size(self) -> (i32, i32) {
+        match self {
+            Shape::Poster => (200, 300),
+            Shape::Wide => (336, 189),
+            Shape::Row => (288, 162),
+            Shape::BigPoster => (320, 480),
+            Shape::BigWide => (560, 315),
+        }
+    }
+    fn wide(self) -> bool {
+        !matches!(self, Shape::Poster | Shape::BigPoster)
+    }
+}
+
+fn hms(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    let (h, m, sec) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m}:{sec:02}") }
+}
+
+fn runtime(s: f64) -> Option<String> {
+    let m = (s / 60.0).round() as u64;
+    match m {
+        0 => None,
+        m if m >= 60 => Some(format!("{}h {:02}m", m / 60, m % 60)),
+        m => Some(format!("{m} min")),
+    }
+}
+
+fn label(text: &str, classes: &[&str]) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.set_xalign(0.0);
+    for c in classes {
+        l.add_css_class(c);
+    }
+    l
+}
+
+fn clear(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    let sw = gtk::ScrolledWindow::new();
+    sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+    sw.set_overlay_scrolling(false); // real, grabbable scrollbars for laser pointers
+    sw.set_vexpand(true);
+    sw.set_child(Some(child));
+    sw
+}
+
+fn padded_vbox(spacing: i32) -> gtk::Box {
+    let v = gtk::Box::new(gtk::Orientation::Vertical, spacing);
+    v.set_margin_top(24);
+    v.set_margin_bottom(32);
+    v.set_margin_start(32);
+    v.set_margin_end(32);
+    v
+}
+
+fn item_subtitle(it: &Item) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match it.kind.as_str() {
+        "Episode" => {
+            if let Some(c) = it.ep_code() {
+                parts.push(c);
+            }
+        }
+        "Series" => {
+            if let Some(y) = it.production_year {
+                parts.push(y.to_string());
+            }
+            if it.unplayed() > 0 {
+                parts.push(format!("{} unwatched", it.unplayed()));
+            }
+        }
+        _ => {
+            if let Some(y) = it.production_year {
+                parts.push(y.to_string());
+            }
+        }
+    }
+    if let Some(p) = it.progress() {
+        if let Some(r) = runtime(it.runtime_secs() * (1.0 - p)) {
+            parts.push(format!("{r} left"));
+        }
+    }
+    parts.join(" · ")
+}
+
+struct Entry {
+    name: String,
+    title: String,
+    reload: Option<Rc<dyn Fn()>>,
+    focus: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+}
+
+struct Ui {
+    window: gtk::ApplicationWindow,
+    stack: gtk::Stack,
+    history: RefCell<Vec<Entry>>,
+    title: gtk::Label,
+    back_btn: gtk::Button,
+    home_btn: gtk::Button,
+    logout_btn: gtk::Button,
+    toast_label: gtk::Label,
+    toast_rev: gtk::Revealer,
+    toast_src: RefCell<Option<glib::SourceId>>,
+    api: RefCell<Option<Api>>,
+    counter: Cell<u32>,
+    playing: Cell<bool>,
+}
+
+impl Ui {
+    fn build(app: &gtk::Application) {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+        if let Some(s) = gtk::Settings::default() {
+            s.set_gtk_application_prefer_dark_theme(true);
+        }
+        gtk::Window::set_default_icon_name(APP_ID);
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("JellyXR")
+            .icon_name(APP_ID)
+            .default_width(1280)
+            .default_height(820)
+            .build();
+
+        let header = gtk::HeaderBar::new();
+        let back_btn = gtk::Button::with_label("◀  Back");
+        let home_btn = gtk::Button::with_label("⌂  Home");
+        let logout_btn = gtk::Button::with_label("Sign out");
+        let title = gtk::Label::new(Some("JellyXR"));
+        title.add_css_class("hb-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        header.pack_start(&back_btn);
+        header.pack_start(&home_btn);
+        header.set_title_widget(Some(&title));
+        header.pack_end(&logout_btn);
+        window.set_titlebar(Some(&header));
+
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&stack));
+        let toast_label = gtk::Label::new(None);
+        toast_label.add_css_class("toast");
+        toast_label.set_wrap(true);
+        let toast_rev = gtk::Revealer::new();
+        toast_rev.set_child(Some(&toast_label));
+        toast_rev.set_halign(gtk::Align::Center);
+        toast_rev.set_valign(gtk::Align::End);
+        toast_rev.set_transition_type(gtk::RevealerTransitionType::SlideUp);
+        toast_rev.set_can_target(false);
+        overlay.add_overlay(&toast_rev);
+        window.set_child(Some(&overlay));
+
+        let ui = Rc::new(Ui {
+            window,
+            stack,
+            history: RefCell::new(Vec::new()),
+            title,
+            back_btn,
+            home_btn,
+            logout_btn,
+            toast_label,
+            toast_rev,
+            toast_src: RefCell::new(None),
+            api: RefCell::new(None),
+            counter: Cell::new(0),
+            playing: Cell::new(false),
+        });
+
+        let w = Rc::downgrade(&ui);
+        ui.back_btn.connect_clicked(move |_| {
+            if let Some(u) = w.upgrade() {
+                u.back();
+            }
+        });
+        let w = Rc::downgrade(&ui);
+        ui.home_btn.connect_clicked(move |_| {
+            if let Some(u) = w.upgrade() {
+                u.go_home();
+            }
+        });
+        let w = Rc::downgrade(&ui);
+        ui.logout_btn.connect_clicked(move |_| {
+            if let Some(u) = w.upgrade() {
+                u.logout();
+            }
+        });
+
+        // Back: Escape, Alt+Left, BackSpace (outside text fields), mouse back button.
+        let keys = gtk::EventControllerKey::new();
+        let w = Rc::downgrade(&ui);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(u) = w.upgrade() else { return glib::Propagation::Proceed };
+            let in_text = GtkWindowExt::focus(&u.window).map(|f| f.is::<gtk::Text>()).unwrap_or(false);
+            let alt = state.contains(gdk::ModifierType::ALT_MASK);
+            let is_back = key == gdk::Key::Escape
+                || key == gdk::Key::Back
+                || (alt && key == gdk::Key::Left)
+                || (key == gdk::Key::BackSpace && !in_text);
+            if is_back && u.history.borrow().len() > 1 {
+                u.back();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        ui.window.add_controller(keys);
+        let mouse_back = gtk::GestureClick::new();
+        mouse_back.set_button(8);
+        let w = Rc::downgrade(&ui);
+        mouse_back.connect_pressed(move |_, _, _, _| {
+            if let Some(u) = w.upgrade() {
+                u.back();
+            }
+        });
+        ui.window.add_controller(mouse_back);
+
+        let cfg = config::Config::load();
+        if cfg.logged_in() {
+            *ui.api.borrow_mut() = Some(Api::new(&cfg.server, &cfg.token, &cfg.user_id));
+            ui.show_home();
+        } else {
+            ui.show_login(&cfg.server);
+        }
+        ui.window.present();
+
+        // Keep the Ui alive for as long as the window exists.
+        let keep = RefCell::new(Some(ui.clone()));
+        ui.window.connect_close_request(move |_| {
+            keep.borrow_mut().take();
+            glib::Propagation::Proceed
+        });
+    }
+
+    fn api(&self) -> Api {
+        self.api.borrow().clone().unwrap_or_else(|| Api::new("", "", ""))
+    }
+
+    // ---------- navigation ----------
+
+    fn update_header(&self) {
+        let h = self.history.borrow();
+        let logged_in = self.api.borrow().is_some();
+        self.back_btn.set_visible(h.len() > 1);
+        self.home_btn.set_visible(logged_in && h.len() > 1);
+        self.logout_btn.set_visible(logged_in);
+        let t = h.last().map(|e| e.title.clone()).unwrap_or_default();
+        self.title.set_text(if t.is_empty() { "JellyXR" } else { &t });
+        let wt = if t.is_empty() { "JellyXR".to_string() } else { format!("{t} — JellyXR") };
+        self.window.set_title(Some(&wt));
+    }
+
+    fn push(&self, page: &impl IsA<gtk::Widget>, title: &str, reload: Option<Rc<dyn Fn()>>) {
+        if let Some(top) = self.history.borrow().last() {
+            *top.focus.borrow_mut() = GtkWindowExt::focus(&self.window).map(|f| f.downgrade());
+        }
+        let n = self.counter.get() + 1;
+        self.counter.set(n);
+        let name = format!("p{n}");
+        page.add_css_class("page");
+        self.stack.add_named(page, Some(&name));
+        self.stack.set_visible_child_name(&name);
+        self.history.borrow_mut().push(Entry {
+            name,
+            title: title.to_string(),
+            reload,
+            focus: RefCell::new(None),
+        });
+        self.update_header();
+    }
+
+    fn back(&self) {
+        let (old, prev, focus) = {
+            let mut h = self.history.borrow_mut();
+            if h.len() <= 1 {
+                return;
+            }
+            let old = h.pop().unwrap();
+            let top = h.last().unwrap();
+            (old.name, top.name.clone(), top.focus.borrow().as_ref().and_then(|w| w.upgrade()))
+        };
+        self.stack.set_visible_child_name(&prev);
+        if let Some(c) = self.stack.child_by_name(&old) {
+            self.stack.remove(&c);
+        }
+        self.update_header();
+        match focus {
+            Some(f) if f.root().is_some() => {
+                f.grab_focus();
+            }
+            _ => self.focus_first(),
+        }
+    }
+
+    fn reset(&self) {
+        let names: Vec<String> = self.history.borrow_mut().drain(..).map(|e| e.name).collect();
+        for n in names {
+            if let Some(c) = self.stack.child_by_name(&n) {
+                self.stack.remove(&c);
+            }
+        }
+    }
+
+    fn go_home(&self) {
+        while self.history.borrow().len() > 1 {
+            self.back();
+        }
+        self.reload_top();
+    }
+
+    fn reload_top(&self) {
+        let r = self.history.borrow().last().and_then(|e| e.reload.clone());
+        if let Some(r) = r {
+            r();
+        }
+    }
+
+    fn reload_all(&self) {
+        let rs: Vec<Rc<dyn Fn()>> = self.history.borrow().iter().filter_map(|e| e.reload.clone()).collect();
+        for r in rs {
+            r();
+        }
+    }
+
+    fn is_top(&self, page: &gtk::Box) -> bool {
+        self.stack.visible_child().as_ref() == Some(page.upcast_ref())
+    }
+
+    fn focus_first(&self) {
+        if let Some(c) = self.stack.visible_child() {
+            c.child_focus(gtk::DirectionType::TabForward);
+        }
+    }
+
+    /// Create a page whose content is (re)built by `loader`.
+    fn new_page(self: &Rc<Self>, title: &str, loader: impl Fn(&Rc<Ui>, &gtk::Box) + 'static) {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.set_vexpand(true);
+        page.set_hexpand(true);
+        let weak = Rc::downgrade(self);
+        let p = page.clone();
+        let reload: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                clear(&p);
+                let l = label("Loading…", &["dim", "h2"]);
+                l.set_halign(gtk::Align::Center);
+                l.set_valign(gtk::Align::Center);
+                l.set_vexpand(true);
+                p.append(&l);
+                loader(&ui, &p);
+            }
+        });
+        self.push(&page, title, Some(reload.clone()));
+        reload();
+    }
+
+    /// Run blocking `work` on a worker thread, then `done` on the GTK thread.
+    fn run<T: Send + 'static>(
+        self: &Rc<Self>,
+        work: impl FnOnce() -> api::Res<T> + Send + 'static,
+        done: impl FnOnce(&Rc<Ui>, T) + 'static,
+    ) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(work).await;
+            let Some(ui) = weak.upgrade() else { return };
+            match r {
+                Ok(Ok(v)) => done(&ui, v),
+                Ok(Err(ApiError::Unauthorized)) => {
+                    ui.toast("Your session has expired. Please sign in again.");
+                    ui.forget_login();
+                }
+                Ok(Err(e)) => ui.toast(&e.to_string()),
+                Err(_) => ui.toast("Internal error"),
+            }
+        });
+    }
+
+    fn toast(self: &Rc<Self>, msg: &str) {
+        eprintln!("jellyxr: {msg}");
+        self.toast_label.set_text(msg);
+        self.toast_rev.set_reveal_child(true);
+        if let Some(id) = self.toast_src.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_seconds_local_once(5, move || {
+            if let Some(u) = weak.upgrade() {
+                u.toast_src.borrow_mut().take();
+                u.toast_rev.set_reveal_child(false);
+            }
+        });
+        *self.toast_src.borrow_mut() = Some(id);
+    }
+
+    // ---------- login ----------
+
+    fn forget_login(self: &Rc<Self>) {
+        let mut cfg = config::Config::load();
+        if cfg.server.is_empty() {
+            cfg.server = self.api().server;
+        }
+        cfg.token.clear();
+        cfg.user_id.clear();
+        if let Err(e) = cfg.save() {
+            self.toast(&format!("Could not save settings: {e}"));
+        }
+        *self.api.borrow_mut() = None;
+        self.show_login(&cfg.server);
+    }
+
+    fn logout(self: &Rc<Self>) {
+        let api = self.api();
+        std::thread::spawn(move || {
+            let _ = api.logout();
+        });
+        self.forget_login();
+    }
+
+    fn login_ok(self: &Rc<Self>, api: Api) {
+        let cfg = config::Config {
+            server: api.server.clone(),
+            user_id: api.user_id.clone(),
+            token: api.token.clone(),
+        };
+        if let Err(e) = cfg.save() {
+            self.toast(&format!("Signed in, but could not save settings: {e}"));
+        }
+        *self.api.borrow_mut() = Some(api);
+        self.show_home();
+    }
+
+    fn show_login(self: &Rc<Self>, server: &str) {
+        self.reset();
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let form = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        form.set_halign(gtk::Align::Center);
+        form.set_valign(gtk::Align::Center);
+        form.set_vexpand(true);
+        form.set_size_request(680, -1);
+        form.set_margin_top(24);
+        form.set_margin_bottom(24);
+
+        form.append(&label("JellyXR", &["h1"]));
+        form.append(&label("Sign in to your Jellyfin server", &["dim"]));
+
+        let server_e = gtk::Entry::new();
+        server_e.set_placeholder_text(Some("e.g. http://192.168.1.10:8096"));
+        server_e.set_text(server);
+        let user_e = gtk::Entry::new();
+        user_e.set_placeholder_text(Some("Username"));
+        let pass_e = gtk::PasswordEntry::new();
+        pass_e.set_show_peek_icon(true);
+        pass_e.set_property("placeholder-text", "Password");
+        form.append(&label("Server", &["dim"]));
+        form.append(&server_e);
+        form.append(&label("Username", &["dim"]));
+        form.append(&user_e);
+        form.append(&label("Password", &["dim"]));
+        form.append(&pass_e);
+
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+        buttons.set_homogeneous(true);
+        buttons.set_margin_top(12);
+        let sign_in = gtk::Button::with_label("Sign in");
+        sign_in.add_css_class("primary");
+        let qc = gtk::Button::with_label("Quick Connect");
+        buttons.append(&sign_in);
+        buttons.append(&qc);
+        form.append(&buttons);
+
+        let status = label("", &["dim"]);
+        status.set_wrap(true);
+        form.append(&status);
+        let code = label("", &["qc-code"]);
+        code.set_halign(gtk::Align::Center);
+        code.set_visible(false);
+        form.append(&code);
+        let cancel_qc = gtk::Button::with_label("Cancel Quick Connect");
+        cancel_qc.set_visible(false);
+        form.append(&cancel_qc);
+
+        outer.append(&scrolled(&form));
+
+        // ---- password sign in ----
+        let do_sign_in = {
+            let weak = Rc::downgrade(self);
+            let (server_e, user_e, pass_e, status, sign_in) =
+                (server_e.clone(), user_e.clone(), pass_e.clone(), status.clone(), sign_in.clone());
+            move || {
+                let server = server_e.text().to_string();
+                let user = user_e.text().trim().to_string();
+                if server.trim().is_empty() || user.is_empty() {
+                    status.add_css_class("err");
+                    status.set_text("Please enter the server address and your username.");
+                    return;
+                }
+                let pass = pass_e.text().to_string();
+                status.remove_css_class("err");
+                status.set_text("Signing in…");
+                sign_in.set_sensitive(false);
+                let (status, sign_in, pass_e, weak) = (status.clone(), sign_in.clone(), pass_e.clone(), weak.clone());
+                glib::spawn_future_local(async move {
+                    // `pass` moves into the worker and is dropped there; never stored or logged.
+                    let r = gio::spawn_blocking(move || Api::authenticate(&server, &user, &pass)).await;
+                    sign_in.set_sensitive(true);
+                    pass_e.set_text("");
+                    let Some(ui) = weak.upgrade() else { return };
+                    match r {
+                        Ok(Ok(api)) => ui.login_ok(api),
+                        Ok(Err(ApiError::Unauthorized)) => {
+                            status.add_css_class("err");
+                            status.set_text("Wrong username or password.");
+                        }
+                        Ok(Err(e)) => {
+                            status.add_css_class("err");
+                            status.set_text(&e.to_string());
+                        }
+                        Err(_) => status.set_text("Internal error"),
+                    }
+                });
+            }
+        };
+        let f = Rc::new(do_sign_in);
+        let f2 = f.clone();
+        sign_in.connect_clicked(move |_| f2());
+        let f2 = f.clone();
+        pass_e.connect_activate(move |_| f2());
+        let pe = pass_e.clone();
+        user_e.connect_activate(move |_| {
+            pe.grab_focus();
+        });
+        let ue = user_e.clone();
+        server_e.connect_activate(move |_| {
+            ue.grab_focus();
+        });
+
+        // ---- Quick Connect ----
+        let cancel_flag: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::new(RefCell::new(None));
+        {
+            let cf = cancel_flag.clone();
+            let (code, cq, status, buttons) = (code.clone(), cancel_qc.clone(), status.clone(), buttons.clone());
+            cancel_qc.connect_clicked(move |_| {
+                if let Some(f) = cf.borrow_mut().take() {
+                    f.store(true, Ordering::SeqCst);
+                }
+                code.set_visible(false);
+                cq.set_visible(false);
+                buttons.set_sensitive(true);
+                status.set_text("Quick Connect cancelled.");
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let (server_e, code, cancel_qc, status, buttons) =
+                (server_e.clone(), code.clone(), cancel_qc.clone(), status.clone(), buttons.clone());
+            qc.connect_clicked(move |_| {
+                let server = server_e.text().to_string();
+                if server.trim().is_empty() {
+                    status.add_css_class("err");
+                    status.set_text("Please enter the server address first.");
+                    return;
+                }
+                let flag = Arc::new(AtomicBool::new(false));
+                *cancel_flag.borrow_mut() = Some(flag.clone());
+                status.remove_css_class("err");
+                status.set_text("Requesting a Quick Connect code…");
+                buttons.set_sensitive(false);
+                let (code, cancel_qc, status, buttons, weak) =
+                    (code.clone(), cancel_qc.clone(), status.clone(), buttons.clone(), weak.clone());
+                glib::spawn_future_local(async move {
+                    let fail = |msg: String| {
+                        status.add_css_class("err");
+                        status.set_text(&msg);
+                        code.set_visible(false);
+                        cancel_qc.set_visible(false);
+                        buttons.set_sensitive(true);
+                    };
+                    let (api, qcs) = match gio::spawn_blocking(move || Api::quick_connect_start(&server)).await {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(ApiError::Unauthorized)) => {
+                            return fail("Quick Connect is disabled on this server (Dashboard → General).".into());
+                        }
+                        Ok(Err(e)) => return fail(e.to_string()),
+                        Err(_) => return fail("Internal error".into()),
+                    };
+                    code.set_text(&qcs.code);
+                    code.set_visible(true);
+                    cancel_qc.set_visible(true);
+                    status.set_text("On your phone or PC, open Jellyfin → your profile → Quick Connect, and enter this code:");
+                    let secret = qcs.secret.clone();
+                    let f = flag.clone();
+                    let r = gio::spawn_blocking(move || -> api::Res<Option<Api>> {
+                        let mut api = api;
+                        let start = std::time::Instant::now();
+                        while start.elapsed().as_secs() < 300 {
+                            for _ in 0..30 {
+                                if f.load(Ordering::SeqCst) {
+                                    return Ok(None);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            if api.quick_connect_poll(&secret)? {
+                                api.quick_connect_finish(&secret)?;
+                                return Ok(Some(api));
+                            }
+                        }
+                        Err(ApiError::Net("the Quick Connect code expired".into()))
+                    })
+                    .await;
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match r {
+                        Ok(Ok(Some(api))) => {
+                            if let Some(ui) = weak.upgrade() {
+                                ui.login_ok(api);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(e)) => fail(e.to_string()),
+                        Err(_) => fail("Internal error".into()),
+                    }
+                });
+            });
+        }
+
+        self.push(&outer, "Sign in", None);
+        if server.is_empty() {
+            server_e.grab_focus();
+        } else {
+            user_e.grab_focus();
+        }
+    }
+
+    // ---------- tiles ----------
+
+    fn load_image(self: &Rc<Self>, pic: &gtk::Picture, spec: Option<api::ImgSpec>, w: i32, h: i32) {
+        let Some(spec) = spec else { return };
+        let api = self.api();
+        let weak = pic.downgrade();
+        glib::spawn_future_local(async move {
+            if let Some(tex) = images::load(&api, &spec, w, h).await {
+                if let Some(p) = weak.upgrade() {
+                    p.set_paintable(Some(&tex));
+                }
+            }
+        });
+    }
+
+    fn image_box(self: &Rc<Self>, it: &Item, shape: Shape, fallback_text: &str) -> gtk::Overlay {
+        let (w, h) = shape.size();
+        let ov = gtk::Overlay::new();
+        ov.add_css_class("tile-img");
+        ov.set_overflow(gtk::Overflow::Hidden);
+        ov.set_size_request(w, h);
+        ov.set_halign(gtk::Align::Start);
+        ov.set_valign(gtk::Align::Start);
+        let pic = gtk::Picture::new();
+        pic.set_content_fit(gtk::ContentFit::Cover);
+        pic.set_can_shrink(true);
+        pic.set_size_request(w, h);
+        ov.set_child(Some(&pic));
+        let spec = if shape.wide() { it.wide().or_else(|| it.poster()) } else { it.poster() };
+        if spec.is_none() {
+            let l = gtk::Label::new(Some(fallback_text));
+            l.add_css_class("noimg");
+            l.set_wrap(true);
+            l.set_justify(gtk::Justification::Center);
+            l.set_margin_start(12);
+            l.set_margin_end(12);
+            ov.add_overlay(&l);
+        }
+        self.load_image(&pic, spec, w, h);
+        if let Some(p) = it.progress() {
+            let pb = gtk::ProgressBar::new();
+            pb.add_css_class("tile-progress");
+            pb.set_fraction(p);
+            pb.set_valign(gtk::Align::End);
+            ov.add_overlay(&pb);
+        }
+        if it.played() {
+            let b = gtk::Label::new(Some("✓"));
+            b.add_css_class("badge");
+            b.set_halign(gtk::Align::End);
+            b.set_valign(gtk::Align::Start);
+            ov.add_overlay(&b);
+        }
+        ov
+    }
+
+    fn tile(self: &Rc<Self>, it: &Item, shape: Shape) -> gtk::Box {
+        let (w, _) = shape.size();
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        b.set_size_request(w, -1);
+        let (title, sub) = if shape.wide() && it.kind == "Episode" {
+            let t = it.series_name.clone().unwrap_or_else(|| it.name.clone());
+            let s = [it.ep_code(), Some(it.name.clone())].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            (t, s)
+        } else {
+            (it.name.clone(), item_subtitle(it))
+        };
+        b.append(&self.image_box(it, shape, &title));
+        let t = label(&title, &["tile-title"]);
+        t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        t.set_max_width_chars(1);
+        t.set_hexpand(true);
+        b.append(&t);
+        if !sub.is_empty() {
+            let s = label(&sub, &["tile-sub"]);
+            s.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            s.set_max_width_chars(1);
+            b.append(&s);
+        }
+        b
+    }
+
+    /// A wrapping block of tiles (small lists: home sections, seasons).
+    fn flow(self: &Rc<Self>, items: Vec<Item>, shape: Shape) -> gtk::FlowBox {
+        let fb = gtk::FlowBox::new();
+        fb.set_selection_mode(gtk::SelectionMode::None);
+        fb.set_activate_on_single_click(true);
+        fb.set_homogeneous(true);
+        fb.set_max_children_per_line(30);
+        fb.set_row_spacing(6);
+        fb.set_column_spacing(6);
+        fb.set_valign(gtk::Align::Start);
+        for it in &items {
+            fb.insert(&self.tile(it, shape), -1);
+        }
+        let weak = Rc::downgrade(self);
+        let items = Rc::new(items);
+        fb.connect_child_activated(move |_, child| {
+            if let (Some(ui), Some(it)) = (weak.upgrade(), items.get(child.index() as usize)) {
+                ui.open_item(it);
+            }
+        });
+        fb
+    }
+
+    /// A virtualised grid for large libraries: only visible tiles exist.
+    fn grid(self: &Rc<Self>, items: Vec<Item>) -> gtk::Widget {
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        for it in items {
+            store.append(&glib::BoxedAnyObject::new(it));
+        }
+        let factory = gtk::SignalListItemFactory::new();
+        let weak: Weak<Ui> = Rc::downgrade(self);
+        factory.connect_bind(move |_, obj| {
+            let Some(li) = obj.downcast_ref::<gtk::ListItem>() else { return };
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(b) = li.item().and_downcast::<glib::BoxedAnyObject>() {
+                let it = b.borrow::<Item>();
+                li.set_child(Some(&ui.tile(&it, Shape::Poster)));
+            }
+        });
+        factory.connect_unbind(|_, obj| {
+            if let Some(li) = obj.downcast_ref::<gtk::ListItem>() {
+                li.set_child(None::<&gtk::Widget>);
+            }
+        });
+        let sel = gtk::NoSelection::new(Some(store.clone()));
+        let gv = gtk::GridView::new(Some(sel), Some(factory));
+        gv.set_single_click_activate(true);
+        gv.set_max_columns(16);
+        gv.set_min_columns(1);
+        gv.set_margin_start(20);
+        gv.set_margin_end(20);
+        let weak = Rc::downgrade(self);
+        gv.connect_activate(move |_, pos| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(b) = store.item(pos).and_downcast::<glib::BoxedAnyObject>() {
+                let it = b.borrow::<Item>().clone();
+                ui.open_item(&it);
+            }
+        });
+        scrolled(&gv).upcast()
+    }
+
+    // ---------- pages ----------
+
+    fn open_item(self: &Rc<Self>, it: &Item) {
+        match it.kind.as_str() {
+            "Series" => self.open_series(it.id.clone(), it.name.clone()),
+            "Season" => self.open_season(
+                it.series_id.clone().unwrap_or_default(),
+                it.id.clone(),
+                format!("{} — {}", it.series_name.clone().unwrap_or_default(), it.name),
+            ),
+            "Movie" | "Episode" | "Video" | "MusicVideo" | "Trailer" => {
+                self.open_details(it.id.clone(), it.name.clone())
+            }
+            _ if it.is_folder.unwrap_or(false)
+                || matches!(it.kind.as_str(), "CollectionFolder" | "UserView" | "Folder" | "BoxSet" | "Playlist") =>
+            {
+                self.open_library(it.id.clone(), it.name.clone(), it.collection_type.clone())
+            }
+            _ => self.open_details(it.id.clone(), it.name.clone()),
+        }
+    }
+
+    fn show_home(self: &Rc<Self>) {
+        self.reset();
+        self.new_page("Home", |ui, page| {
+            let api = ui.api();
+            let page = page.clone();
+            ui.run(
+                move || Ok((api.resume()?, api.next_up()?, api.views()?)),
+                move |ui, (resume, next, views)| {
+                    clear(&page);
+                    let v = padded_vbox(8);
+                    let mut any = false;
+                    for (title, items) in [("Continue Watching", resume), ("Next Up", next), ("Libraries", views)] {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        any = true;
+                        v.append(&label(title, &["h2"]));
+                        v.append(&ui.flow(items, Shape::Wide));
+                    }
+                    if !any {
+                        v.append(&label("Nothing here yet — the server returned no libraries.", &["dim"]));
+                    }
+                    page.append(&scrolled(&v));
+                    if ui.is_top(&page) {
+                        ui.focus_first();
+                    }
+                },
+            );
+        });
+    }
+
+    fn open_library(self: &Rc<Self>, id: String, name: String, ct: Option<String>) {
+        self.new_page(&name, move |ui, page| {
+            let api = ui.api();
+            let (id, ct, page) = (id.clone(), ct.clone(), page.clone());
+            ui.run(
+                move || api.children(&id, ct.as_deref()),
+                move |ui, items| {
+                    clear(&page);
+                    if items.is_empty() {
+                        let l = label("This library is empty.", &["dim", "h2"]);
+                        l.set_margin_start(32);
+                        page.append(&l);
+                        return;
+                    }
+                    let count = label(&format!("{} items", items.len()), &["dim"]);
+                    count.set_margin_start(32);
+                    count.set_margin_top(12);
+                    page.append(&count);
+                    page.append(&ui.grid(items));
+                    if ui.is_top(&page) {
+                        ui.focus_first();
+                    }
+                },
+            );
+        });
+    }
+
+    fn header_block(self: &Rc<Self>, it: &Item, shape: Shape, meta: &str) -> (gtk::Box, gtk::Box) {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 32);
+        row.append(&self.image_box(it, shape, &it.name));
+        let info = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        info.set_hexpand(true);
+        let t = label(&it.name, &["h1"]);
+        t.set_wrap(true);
+        info.append(&t);
+        if !meta.is_empty() {
+            let m = label(meta, &["dim"]);
+            m.set_wrap(true);
+            info.append(&m);
+        }
+        if let Some(o) = it.overview.as_deref().filter(|s| !s.is_empty()) {
+            let l = label(o, &["overview"]);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l.set_max_width_chars(70);
+            info.append(&l);
+        }
+        row.append(&info);
+        (row, info)
+    }
+
+    fn meta_line(it: &Item) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let (Some(s), Some(c)) = (&it.series_name, it.ep_code()) {
+            parts.push(format!("{s} · {c}"));
+        }
+        if let Some(y) = it.production_year {
+            parts.push(y.to_string());
+        }
+        if let Some(r) = runtime(it.runtime_secs()) {
+            parts.push(r);
+        }
+        if let Some(r) = &it.official_rating {
+            parts.push(r.clone());
+        }
+        if let Some(c) = it.community_rating {
+            parts.push(format!("★ {c:.1}"));
+        }
+        if it.played() {
+            parts.push("Watched".into());
+        }
+        parts.join("   ·   ")
+    }
+
+    fn open_series(self: &Rc<Self>, id: String, name: String) {
+        self.new_page(&name, move |ui, page| {
+            let api = ui.api();
+            let (id, page) = (id.clone(), page.clone());
+            ui.run(
+                move || Ok((api.item(&id)?, api.seasons(&id)?)),
+                move |ui, (series, mut seasons)| {
+                    clear(&page);
+                    let v = padded_vbox(16);
+                    let mut meta = Self::meta_line(&series);
+                    if series.unplayed() > 0 {
+                        meta.push_str(&format!("   ·   {} unwatched", series.unplayed()));
+                    }
+                    let (head, _) = ui.header_block(&series, Shape::BigPoster, &meta);
+                    v.append(&head);
+                    v.append(&label("Seasons", &["h2"]));
+                    if seasons.is_empty() {
+                        v.append(&label("No seasons found.", &["dim"]));
+                    }
+                    for s in seasons.iter_mut() {
+                        s.series_id.get_or_insert_with(|| series.id.clone());
+                        s.series_name.get_or_insert_with(|| series.name.clone());
+                    }
+                    v.append(&ui.flow(seasons, Shape::Poster));
+                    page.append(&scrolled(&v));
+                    if ui.is_top(&page) {
+                        ui.focus_first();
+                    }
+                },
+            );
+        });
+    }
+
+    fn open_season(self: &Rc<Self>, series: String, season: String, title: String) {
+        self.new_page(&title, move |ui, page| {
+            let api = ui.api();
+            let (series, season, page) = (series.clone(), season.clone(), page.clone());
+            ui.run(
+                move || api.episodes(&series, &season),
+                move |ui, eps| {
+                    clear(&page);
+                    let list = gtk::ListBox::new();
+                    list.set_selection_mode(gtk::SelectionMode::None);
+                    list.set_activate_on_single_click(true);
+                    list.set_margin_start(24);
+                    list.set_margin_end(24);
+                    list.set_margin_top(12);
+                    for e in &eps {
+                        let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+                        row.append(&ui.image_box(e, Shape::Row, &e.name));
+                        let info = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                        info.set_valign(gtk::Align::Center);
+                        info.set_hexpand(true);
+                        let num = e.index_number.map(|n| format!("{n}. ")).unwrap_or_default();
+                        let t = label(&format!("{num}{}", e.name), &["tile-title"]);
+                        t.set_wrap(true);
+                        info.append(&t);
+                        let mut meta: Vec<String> = Vec::new();
+                        if let Some(r) = runtime(e.runtime_secs()) {
+                            meta.push(r);
+                        }
+                        if e.played() {
+                            meta.push("Watched".into());
+                        } else if e.resume_secs() > 0.0 {
+                            meta.push(format!("Resume at {}", hms(e.resume_secs())));
+                        }
+                        info.append(&label(&meta.join(" · "), &["tile-sub"]));
+                        if let Some(o) = e.overview.as_deref().filter(|s| !s.is_empty()) {
+                            let l = label(o, &["tile-sub"]);
+                            l.set_wrap(true);
+                            l.set_lines(2);
+                            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                            l.set_max_width_chars(80);
+                            info.append(&l);
+                        }
+                        row.append(&info);
+                        list.append(&row);
+                    }
+                    if eps.is_empty() {
+                        page.append(&label("No episodes found.", &["dim"]));
+                    }
+                    let weak = Rc::downgrade(ui);
+                    let eps = Rc::new(eps);
+                    list.connect_row_activated(move |_, row| {
+                        if let (Some(ui), Some(e)) = (weak.upgrade(), eps.get(row.index() as usize)) {
+                            ui.open_details(e.id.clone(), e.name.clone());
+                        }
+                    });
+                    page.append(&scrolled(&list));
+                    if ui.is_top(&page) {
+                        ui.focus_first();
+                    }
+                },
+            );
+        });
+    }
+
+    fn open_details(self: &Rc<Self>, id: String, name: String) {
+        self.new_page(&name, move |ui, page| {
+            let api = ui.api();
+            let (id, page) = (id.clone(), page.clone());
+            ui.run(
+                move || api.item(&id),
+                move |ui, it| {
+                    clear(&page);
+                    let v = padded_vbox(16);
+                    let shape = if it.kind == "Episode" || it.poster().is_none() { Shape::BigWide } else { Shape::BigPoster };
+                    let (head, info) = ui.header_block(&it, shape, &Self::meta_line(&it));
+                    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+                    buttons.set_margin_top(16);
+                    let buttons2 = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+                    let it = Rc::new(it);
+                    let resume = it.resume_secs();
+                    let w = Rc::downgrade(ui);
+                    let mk = |row: &gtk::Box, text: &str, primary: bool, f: Box<dyn Fn()>| -> gtk::Button {
+                        let b = gtk::Button::with_label(text);
+                        if primary {
+                            b.add_css_class("primary");
+                        }
+                        b.connect_clicked(move |_| f());
+                        row.append(&b);
+                        b
+                    };
+                    let mut first: Option<gtk::Button> = None;
+                    if resume > 1.0 {
+                        let (w2, it2) = (w.clone(), it.clone());
+                        first = Some(mk(
+                            &buttons,
+                            &format!("▶  Resume from {}", hms(resume)),
+                            true,
+                            Box::new(move || {
+                                if let Some(u) = w2.upgrade() {
+                                    u.play(&it2, resume);
+                                }
+                            }),
+                        ));
+                    }
+                    {
+                        let (w2, it2) = (w.clone(), it.clone());
+                        let b = mk(
+                            &buttons,
+                            if resume > 1.0 { "↺  Play from start" } else { "▶  Play" },
+                            resume <= 1.0,
+                            Box::new(move || {
+                                if let Some(u) = w2.upgrade() {
+                                    u.play(&it2, 0.0);
+                                }
+                            }),
+                        );
+                        first.get_or_insert(b);
+                    }
+                    {
+                        let (w2, it2) = (w.clone(), it.clone());
+                        let played = it.played();
+                        mk(
+                            &buttons2,
+                            if played { "Mark unwatched" } else { "✓  Mark watched" },
+                            false,
+                            Box::new(move || {
+                                let Some(u) = w2.upgrade() else { return };
+                                let api = u.api();
+                                let id = it2.id.clone();
+                                u.run(move || api.set_played(&id, !played), |u, _| u.reload_all());
+                            }),
+                        );
+                    }
+                    if let (Some(sid), Some(sname)) = (it.series_id.clone(), it.series_name.clone()) {
+                        let w2 = w.clone();
+                        mk(
+                            &buttons2,
+                            "Go to series",
+                            false,
+                            Box::new(move || {
+                                if let Some(u) = w2.upgrade() {
+                                    u.open_series(sid.clone(), sname.clone());
+                                }
+                            }),
+                        );
+                    }
+                    info.append(&buttons);
+                    info.append(&buttons2);
+                    v.append(&head);
+                    page.append(&scrolled(&v));
+                    if ui.is_top(&page) {
+                        if let Some(b) = first {
+                            b.grab_focus();
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    // ---------- playback ----------
+
+    fn play(self: &Rc<Self>, it: &Item, start: f64) {
+        if self.playing.get() {
+            self.toast("A video is already playing. Close the mpv window first.");
+            return;
+        }
+        self.playing.set(true);
+        self.toast("Starting mpv… the video opens in a new window.");
+        let title = match (&it.series_name, it.ep_code()) {
+            (Some(s), Some(c)) => format!("{s} {c} – {}", it.name),
+            _ => it.name.clone(),
+        };
+        let req = player::PlayRequest {
+            api: self.api(),
+            item_id: it.id.clone(),
+            media_source_id: it.media_source_id(),
+            title,
+            start,
+        };
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || player::run(req)).await;
+            let Some(ui) = weak.upgrade() else { return };
+            ui.playing.set(false);
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => ui.toast(&e),
+                Err(_) => ui.toast("Playback thread crashed"),
+            }
+            ui.reload_all();
+        });
+    }
+}
+
+fn main() -> glib::ExitCode {
+    // The software renderer uses ~40 MB less RAM than GL/Vulkan on the Adreno
+    // (driver mappings), and this UI is mostly static. Override with GSK_RENDERER=gl.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: called before GTK or any other thread starts.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
+    glib::set_prgname(Some(APP_ID));
+    glib::set_application_name("JellyXR");
+    let app = gtk::Application::builder().application_id(APP_ID).build();
+    app.connect_activate(|app| {
+        if let Some(w) = app.active_window() {
+            w.present();
+            return;
+        }
+        Ui::build(app);
+    });
+    app.run()
+}
