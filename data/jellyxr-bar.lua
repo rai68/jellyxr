@@ -14,8 +14,9 @@ local st = {
     dragging = false,
     drag_frac = nil,
     mx = -1, my = -1, hover = false,
+    hold_until = 0,
 }
-local hit = { buttons = {}, seek = nil, top = math.huge }
+local hit = { buttons = {}, seek = nil, top = math.huge, head = -1 }
 
 -- ---------- helpers ----------
 
@@ -93,7 +94,7 @@ local function render()
     if not w or w <= 0 or h <= 0 then return end
     ov.res_x, ov.res_y = w, h
     if not st.visible then
-        hit = { buttons = {}, seek = nil, top = math.huge }
+        hit = { buttons = {}, seek = nil, top = math.huge, head = -1 }
         ov.data = ""
         ov:update()
         return
@@ -116,12 +117,25 @@ local function render()
     ev[#ev + 1] = shape(string.format("m 0 %d l %d %d l %d %d l 0 %d", top, w, top, w, top + 3 * S, top + 3 * S),
         "#00A4DC")
 
-    -- title row
+    -- top bar: Back + title only
+    local hb_h = math.floor(16 * S) * 2 + btn_h
+    ev[#ev + 1] = shape(string.format("m 0 0 l %d 0 l %d %d l 0 %d", w, w, hb_h, hb_h), "#0F1216", "18")
+    local back = { id = "exit", x0 = pad, y0 = 16 * S, x1 = pad + 170 * S, y1 = 16 * S + btn_h }
+    local bhov = st.hover and inside(back, st.mx, st.my)
+    ev[#ev + 1] = shape(rrect(back.x0, back.y0, back.x1, back.y1, 16 * S), bhov and "#343C48" or "#262C35")
+    local bcy = (back.y0 + back.y1) / 2
+    ev[#ev + 1] = shape(string.format("m %d %d l %d %d l %d %d", back.x0 + 30 * S, bcy, back.x0 + 46 * S,
+        bcy - 11 * S, back.x0 + 46 * S, bcy + 11 * S), "#E8EAED")
+    ev[#ev + 1] = text(back.x0 + 60 * S, bcy, 4, math.floor(21 * S), "#E8EAED", true, "Back")
+    ev[#ev + 1] = text(back.x1 + 28 * S, bcy, 4, math.floor(24 * S), "#FFFFFF", true, esc(title))
+    hit.head = hb_h
+
+    -- time row
     local ty = top + pad
-    ev[#ev + 1] = text(pad, ty, 7, math.floor(20 * S), "#9AA3AD", false, "Now playing    ") ..
-        string.format("{\\1c%s\\b1\\fs%d}%s", col("#FFFFFF"), math.floor(22 * S), esc(title))
-    local time_s = dur and (fmt(pos) .. " / " .. fmt(dur)) or "Loading…"
-    ev[#ev + 1] = text(w - pad, ty, 9, math.floor(20 * S), "#C9CED4", false, time_s)
+    ev[#ev + 1] = text(pad, ty, 7, math.floor(21 * S), "#E8EAED", true, dur and fmt(pos) or "Loading…")
+    if dur then
+        ev[#ev + 1] = text(w - pad, ty, 9, math.floor(21 * S), "#C9CED4", false, fmt(dur))
+    end
 
     -- seek bar
     local sy = top + pad + 34 * S + 28 * S
@@ -174,6 +188,7 @@ local function render()
         bx = bx + bw + gap
     end
     hit.top = top
+    hit.buttons[#hit.buttons + 1] = back
 
     ov.data = table.concat(ev, "\n")
     ov:update()
@@ -203,6 +218,7 @@ local actions = {
     sub = function() mp.commandv("no-osd", "cycle", "sub") end,
     audio = function() mp.commandv("no-osd", "cycle", "audio") end,
     stop = function() mp.commandv("quit") end,
+    exit = function() mp.commandv("quit") end,
 }
 
 mp.observe_property("mouse-pos", "native", function(_, m)
@@ -237,7 +253,7 @@ mp.add_forced_key_binding("MBTN_LEFT", "jellyxr-click", function(e)
                 return
             end
         end
-        if y < hit.top then -- tap on the picture: hide the bar
+        if y < hit.top and y > hit.head then -- tap on the picture: hide the bars
             st.visible = false
             render()
         end
@@ -255,19 +271,26 @@ end, { complex = true })
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "jellyxr-dbl", function() end)
 mp.add_forced_key_binding("MBTN_RIGHT", "jellyxr-right", function() show(); render() end)
 
+-- Bars disappear when the pointer leaves the window, or stops moving for 3 s
+-- (unless it rests on one of the bars).
 mp.add_periodic_timer(0.25, function()
-    local paused = mp.get_property_bool("pause")
-    local over = st.hover and st.my >= hit.top
-    if st.visible and not paused and not over and not st.dragging
-        and mp.get_time() - st.last_move > HIDE_AFTER then
-        st.visible = false
+    local idle = mp.get_time() - st.last_move
+    local over = st.hover and (st.my >= hit.top or st.my <= hit.head)
+    if st.visible and not st.dragging and mp.get_time() > st.hold_until then
+        if (not st.hover and idle > 0.75) or (idle > HIDE_AFTER and not over) then
+            st.visible = false
+        end
     end
     render()
 end)
 
-mp.observe_property("pause", "bool", function(_, p)
-    if p then show() end
-    render()
-end)
+mp.observe_property("pause", "bool", function() render() end)
 mp.observe_property("osd-dimensions", "native", function() render() end)
-mp.register_event("file-loaded", function() show(); render() end)
+-- Show the bars for a while: at start, and on request (script-message jellyxr-show <secs>).
+local function hold(secs)
+    show()
+    st.hold_until = mp.get_time() + (tonumber(secs) or HIDE_AFTER)
+    render()
+end
+mp.register_event("file-loaded", function() hold(HIDE_AFTER) end)
+mp.register_script_message("jellyxr-show", hold)

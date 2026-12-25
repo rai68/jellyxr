@@ -28,6 +28,9 @@ pub struct Status {
     pub pos: f64,
     pub dur: f64,
     pub paused: bool,
+    /// Display size of the video (after aspect correction), 0 until known.
+    pub vw: i64,
+    pub vh: i64,
 }
 
 pub type Shared = Arc<Mutex<Status>>;
@@ -200,7 +203,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
             .arg("--osc=no")
             .arg("--osd-bar=no")
             .arg("--osd-font-size=40")
-            .arg("--cursor-autohide=no")
+            .arg("--cursor-autohide=3000")
             .arg(format!("--script={}", script.display()));
     } else {
         cmd.arg("--border=no")
@@ -262,6 +265,7 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut loaded = false;
     let mut eof = false;
     let mut icon_done = r.embed.is_some();
+    let (mut vw, mut vh) = (0i64, 0i64);
     let mut load_error: Option<String> = None;
     let mut last_poll = Instant::now() - Duration::from_secs(5);
     let mut last_report = Instant::now();
@@ -271,6 +275,9 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
         if last_poll.elapsed() >= Duration::from_millis(500) {
             let _ = send(&mut w, json!({"command": ["get_property", "time-pos"], "request_id": 10}));
             let _ = send(&mut w, json!({"command": ["get_property", "duration"], "request_id": 11}));
+            if vw == 0 {
+                let _ = send(&mut w, json!({"command": ["get_property", "video-params"], "request_id": 13}));
+            }
             if !icon_done {
                 let _ = send(&mut w, json!({"command": ["get_property", "window-id"], "request_id": 12}));
             }
@@ -294,6 +301,12 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                     Some(11) => {
                         if let Some(d) = msg["data"].as_f64() {
                             dur = d;
+                        }
+                    }
+                    Some(13) => {
+                        let d = &msg["data"];
+                        if let (Some(a), Some(b)) = (d["dw"].as_i64(), d["dh"].as_i64()) {
+                            (vw, vh) = (a, b);
                         }
                     }
                     Some(12) => {
@@ -332,6 +345,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                 s.dur = dur;
                 s.paused = paused;
                 s.loaded = loaded;
+                s.vw = vw;
+                s.vh = vh;
             }
             Ok(_) => {} // partial line, keep reading
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}

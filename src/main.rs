@@ -176,6 +176,9 @@ struct Ui {
     stack: gtk::Stack,
     history: RefCell<Vec<Entry>>,
     title: gtk::Label,
+    header: gtk::HeaderBar,
+    /// Window size before playback resized it to the video's shape.
+    saved_size: Cell<Option<(i32, i32)>>,
     back_btn: gtk::Button,
     home_btn: gtk::Button,
     logout_btn: gtk::Button,
@@ -304,6 +307,8 @@ impl Ui {
             stack,
             history: RefCell::new(Vec::new()),
             title,
+            header,
+            saved_size: Cell::new(None),
             back_btn,
             home_btn,
             logout_btn,
@@ -1283,6 +1288,21 @@ impl Ui {
 
     // ---------- playback ----------
 
+    /// Keep the window width, set the height so the video fills it exactly.
+    fn fit_window_to_video(&self, vw: i64, vh: i64) {
+        let (w, h) = (self.window.width(), self.window.height());
+        if w < 100 || h < 100 {
+            return;
+        }
+        let new_h = ((w as f64) * (vh as f64) / (vw as f64)).round() as i32;
+        if (new_h - h).abs() > 2 {
+            if self.saved_size.get().is_none() {
+                self.saved_size.set(Some((w, h)));
+            }
+            self.window.set_default_size(w, new_h);
+        }
+    }
+
     fn update_now_playing(&self) {
         let s = self.status.lock().unwrap().clone();
         if !s.loaded {
@@ -1366,10 +1386,23 @@ impl Ui {
     fn start_player(self: &Rc<Self>, req: player::PlayRequest, host: Option<(videohost::VideoHost, gtk::Box)>) {
         let embedded = host.is_some();
         if let Some((mut h, page)) = host {
-            // keep the child window over the page when the window is resized
+            // Full-window video: JellyXR's header is hidden; mpv draws a Back/title bar.
+            self.header.set_visible(false);
+            let mut fitted = false;
+            // keep the child window over the page, and fit the window to the video's shape
             let weak = Rc::downgrade(self);
             glib::timeout_add_local(std::time::Duration::from_millis(250), move || match weak.upgrade() {
                 Some(u) if u.playing.get() => {
+                    if !fitted {
+                        let (vw, vh) = {
+                            let s = u.status.lock().unwrap();
+                            (s.vw, s.vh)
+                        };
+                        if vw > 0 && vh > 0 {
+                            fitted = true;
+                            u.fit_window_to_video(vw, vh);
+                        }
+                    }
                     h.sync(page.upcast_ref());
                     glib::ControlFlow::Continue
                 }
@@ -1397,6 +1430,10 @@ impl Ui {
             let Some(ui) = weak.upgrade() else { return };
             ui.playing.set(false);
             ui.np_rev.set_reveal_child(false);
+            ui.header.set_visible(true);
+            if let Some((w, h)) = ui.saved_size.take() {
+                ui.window.set_default_size(w, h);
+            }
             let page = ui.player_page.borrow_mut().take();
             if let Some(name) = page {
                 let on_top = ui.history.borrow().last().map(|e| e.name == name).unwrap_or(false);

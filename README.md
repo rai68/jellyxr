@@ -19,7 +19,9 @@ and playback uses **mpv** as a hidden engine.
   Mark watched.
 - **Video plays inside the JellyXR window.** A JellyXR-style control bar sits over the
   video: seek bar, −10 s / +30 s, Play/Pause, subtitle and audio track, Stop.
-  Click the picture to hide or show the bar, which hides itself after 3 s.
+  A slim top bar shows only Back and the title. Both bars disappear when the
+  pointer leaves the window or rests for 3 s, leaving just the picture. The window
+  takes the video's shape while playing, so there are no extra black bars.
 - Watch progress is reported to Jellyfin (start, every 10 s, pause/unpause, stop),
   and items are marked played at the end, so Continue Watching stays in sync.
 - Back: the **◀ Back** button, Escape, Alt+Left, BackSpace or the mouse back button.
