@@ -310,6 +310,8 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
     let mut eof = false;
     // Up Next: card shown / dismissed by the user / "play now" pressed
     let (mut upnext_shown, mut upnext_cancelled, mut go_next) = (false, false, false);
+    // video position at which the countdown ends
+    let mut upnext_deadline = f64::MAX;
     let mut icon_done = r.embed.is_some();
     let (mut vw, mut vh) = (0i64, 0i64);
     let mut load_error: Option<String> = None;
@@ -340,7 +342,13 @@ fn run_inner(r: &PlayRequest) -> Result<(), String> {
                 let at = media.credits.filter(|c| *c > dur * 0.6 && *c < dur - 5.0).unwrap_or(dur - lead);
                 if !upnext_shown && pos >= at && pos < dur - 0.5 {
                     upnext_shown = true;
-                    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-upnext", short]}));
+                    let count = r.settings.countdown_secs.clamp(1, 120) as f64;
+                    upnext_deadline = (pos + count).min(dur);
+                    let _ = send(&mut w, json!({"command": ["script-message", "jellyxr-upnext", short,
+                        format!("{upnext_deadline:.2}")]}));
+                } else if upnext_shown && !go_next && pos >= upnext_deadline - 0.2 && upnext_deadline < dur - 0.5 {
+                    // countdown over before the end of the episode
+                    go_next = true;
                 } else if upnext_shown && pos < at - 3.0 {
                     // seeked back before the end: hide it again
                     upnext_shown = false;

@@ -284,7 +284,7 @@ local function draw_upnext(ev, w, h, S, bars)
     ev[#ev + 1] = fill(rrect(x0, y0, x1, y1, 18 * S), "#101418", 0.9)
     local pos = mp.get_property_number("time-pos") or 0
     local dur = mp.get_property_number("duration") or 0
-    local left = math.max(0, math.ceil(dur - pos))
+    local left = math.max(0, math.ceil((upnext.deadline or dur) - pos))
     ev[#ev + 1] = text(x0 + 26 * S, y0 + 34 * S, 4, 16 * S, ACCENT, true, "UP NEXT")
     local t = upnext.title
     if #t > 40 then t = t:sub(1, 38) .. "…" end
@@ -589,10 +589,11 @@ mp.register_script_message("jellyxr-info", function(source, bitrate, audio)
 end)
 
 -- From JellyXR: show / hide the Up Next card.
-mp.register_script_message("jellyxr-upnext", function(title)
+mp.register_script_message("jellyxr-upnext", function(title, deadline)
     local pos = mp.get_property_number("time-pos") or 0
     local dur = mp.get_property_number("duration") or 0
-    upnext = { title = title or "", lead = math.max(1, dur - pos) }
+    local d = tonumber(deadline) or dur
+    upnext = { title = title or "", deadline = d, lead = math.max(1, d - pos) }
     render()
 end)
 mp.register_script_message("jellyxr-upnext-hide", function()

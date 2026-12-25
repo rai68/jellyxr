@@ -377,6 +377,19 @@ impl Ui {
             }),
             true,
         );
+        let weak = Rc::downgrade(self);
+        row(
+            &card,
+            "Countdown",
+            "Once the card shows, how long until the next episode starts. Pausing pauses the countdown; \
+             if the episode ends first, the next one starts then.",
+            &choice(&opts(settings::COUNTDOWN_SECS), &cur.countdown_secs.to_string(), move |id| {
+                if let Some(u) = weak.upgrade() {
+                    u.change(|s| s.countdown_secs = id.parse().unwrap_or(30));
+                }
+            }),
+            true,
+        );
         let sw = gtk::Switch::new();
         sw.set_active(cur.embed);
         let weak = Rc::downgrade(self);

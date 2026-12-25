@@ -36,6 +36,8 @@ pub struct Settings {
     /// Play the next episode automatically, with an Up Next card this many seconds before the end.
     pub autoplay: bool,
     pub upnext_secs: u32,
+    /// Seconds the Up Next card counts down before the next episode starts.
+    pub countdown_secs: u32,
 }
 
 impl Default for Settings {
@@ -57,6 +59,7 @@ impl Default for Settings {
             memory_mode: "balanced".into(),
             autoplay: true,
             upnext_secs: 30,
+            countdown_secs: 30,
         }
     }
 }
@@ -85,6 +88,9 @@ pub const BUFFERS: &[(&str, &str)] = &[
 ];
 
 pub const UPNEXT_SECS: &[(&str, &str)] = &[("15", "15 s"), ("30", "30 s"), ("45", "45 s"), ("60", "60 s")];
+
+pub const COUNTDOWN_SECS: &[(&str, &str)] =
+    &[("5", "5 s"), ("10", "10 s"), ("15", "15 s"), ("20", "20 s"), ("25", "25 s"), ("30", "30 s")];
 
 pub const MEMORY_MODES: &[(&str, &str)] =
     &[("low", "Low"), ("balanced", "Balanced (default)"), ("high", "High")];
