@@ -1,0 +1,79 @@
+# Build and test on every push and pull request; on a version tag (v1.2.3) also publish a
+# GitHub release with the ARM64 package and its checksum.
+#
+# The Steam Frame is ARM64, so this builds on GitHub's ARM64 runner (free for public repos).
+# Ubuntu 24.04 has GTK 4.14 and glibc 2.39; the binary needs GTK >= 4.12 and glibc <= the
+# Frame's (2.43 on SteamOS 0.5.12), so it runs there and links against the Frame's own GTK.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK 4 development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $v"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build and package
+        run: scripts/package.sh
+
+      - name: Show what the binary needs
+        run: |
+          ls -l dist
+          objdump -T target/release/jellyxr | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jellyxr-linux-aarch64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: jellyxr-linux-aarch64
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "JellyXR ${GITHUB_REF_NAME#v}" \
+            --generate-notes

@@ -1,130 +1,109 @@
 # JellyXR
 
-A small, lightweight [Jellyfin](https://jellyfin.org) client for VR desktops, built
-for the Steam Frame (SteamOS, ARM64, gamescope). It uses plain **GTK4** widgets
-(Rust + gtk4-rs). There is **no web engine** (no Chromium, Electron or QtWebEngine),
-and playback uses **mpv** as a hidden engine.
+A small, native [Jellyfin](https://jellyfin.org) client for the **Steam Frame** headset (and
+other ARM64 Linux desktops). It's written in Rust with plain **GTK 4** widgets, has **no web
+engine** (no Chromium, Electron or QtWebEngine), and plays video through **mpv**, drawn right
+inside its own window.
 
-- About **30–55 MB PSS** while browsing (see *Memory* below).
-- Big, dark, laser-pointer-friendly UI. Everything works without a keyboard.
+- **Light:** about 30–60 MB of memory while browsing (26–44 MB in Low memory mode), against
+  several hundred MB for web-based clients.
+- **Made for VR:** big, dark, pointer-friendly controls. Everything works without a keyboard,
+  including sign-in (Quick Connect).
+- **Private by design:** only the server address, user ID and an access token are stored (file
+  mode `0600`). The password is never saved or logged, and the token never appears in a URL or on
+  a command line.
 
-## Features
+## Install
 
-- Sign in with username/password or **Quick Connect** (no typing in VR).
-- Home: Continue Watching, Next Up, Libraries.
-- Library grid with posters. Only visible tiles are created, and posters are cached
-  on disk in `~/.cache/jellyxr/images`.
-- Series → seasons → episodes, and a details page with Resume / Play from start /
-  Mark watched.
-- **Video plays inside the JellyXR window**, with flat, translucent controls over the
-  video (gradients fading into the picture): seek bar with buffered range,
-  ↺10 / play-pause / 30↻, and subtitle and audio icons that open a track list.
-  A slim top bar shows only Back and the title. Both bars disappear when the
-  pointer leaves the window or rests for 3 s, leaving just the picture. The window
-  takes the video's shape while playing, so there are no extra black bars.
-- Watch progress is reported to Jellyfin (start, every 10 s, pause/unpause, stop),
-  and items are marked played at the end, so Continue Watching stays in sync.
-- Back: the **◀ Back** button, Escape, Alt+Left, BackSpace or the mouse back button.
-
-## Requirements
-
-- GTK 4.12+ development files, gcc, pkg-config, Rust (`rustup`, user install is fine).
-- mpv from Flathub: `flatpak install --user flathub io.mpv.Mpv`
-
-## Build and install (user-level, no root)
+On the Frame, open a terminal (Desktop Mode → Konsole) and run:
 
 ```sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/rai68/jellyxr/main/scripts/get-jellyxr.sh | sh
 ```
 
-This builds `cargo build --release` and installs:
+This downloads the latest [release](https://github.com/rai68/jellyxr/releases), checks its
+SHA-256 checksum, and installs into your home folder: `~/.local/bin/jellyxr`, plus a menu entry
+and icons. It also installs **mpv** from Flathub for your user if you don't have it yet. Nothing
+system-wide is touched, so it survives SteamOS's read-only root filesystem and updates.
 
-- `~/.local/bin/jellyxr`
-- `~/.local/share/applications/jellyxr.desktop` (`StartupWMClass=io.github.jellyxr`)
-- icons in `~/.local/share/icons/hicolor/`
+<details>
+<summary>Prefer to look before you run it, or install by hand?</summary>
 
-## Profile & settings
+```sh
+curl -fsSLO https://raw.githubusercontent.com/rai68/jellyxr/main/scripts/get-jellyxr.sh
+less get-jellyxr.sh
+sh get-jellyxr.sh                # options: --version 0.1.0, --no-mpv, --uninstall
+```
 
-Tap your avatar (top right) for the profile page:
+Or download `jellyxr-<version>-linux-aarch64.tar.gz` from the releases page, unpack it, and run
+`./install.sh` inside. To remove it: `sh get-jellyxr.sh --uninstall` (keeps your sign-in and
+settings in `~/.config/jellyxr`).
+</details>
 
-- **Interface**: interface size and player-controls size (25–200 %).
-- **Playback**: default quality (Original, or 20 / 10 / 6 / 4 / 2 / 1 Mbps, which the
-  server transcodes), play inside JellyXR, hardware decoding.
-- **Advanced**: GTK renderer (software / OpenGL / Vulkan, needs a restart; there's a
-  restart button), mpv video output, extra mpv options, poster cache, reset.
-- **Pointer**: dot, ring, arrow or the system pointer, in 8 colours and 3 sizes.
-- **Debug**: mpv playback statistics overlay; versions and live memory use.
-- **Sign out**.
+To build from source instead, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
-To drop something from Continue Watching, point at its tile and tap the × in the
-corner, or use "Remove from Continue Watching" on its page. This clears the saved
-position on the server, so it disappears in every Jellyfin app.
+## What it does
 
-Settings live in `~/.config/jellyxr/settings.json` (no secrets). In the player, the
-⚙ icon switches quality on the fly; while transcoding, the speaker list shows the
-file's audio tracks and text subtitles are added from the server.
+- Sign in with a password or **Quick Connect**.
+- Home with **Continue Watching** (with a × to remove items, synced to the server), **Next Up**
+  and your libraries; series → seasons → episodes; Previous / Next episode in the top bar.
+- **Video inside the window** with a flat, see-through control bar that fades away, plus on-the-fly
+  **quality** switching (server transcoding), and audio and subtitle menus.
+- **Up Next** card with a countdown and autoplay of the next episode.
+- **Settings:** interface and player size (25–200 %), custom pointer (style, colour, size),
+  default quality, autoplay timing, **Memory use** (Low hides pictures) and an automatic video
+  buffer that grows for VPN or internet servers, renderer and mpv options, and a debug panel.
 
-## Privacy and security
+See [docs/USAGE.md](docs/USAGE.md) for the details of each.
 
-- `~/.config/jellyxr/config.json` (mode `0600`, directory `0700`) stores **only** the
-  server URL, user ID and access token. The password is never stored or logged.
-- The token is sent in the `Authorization` header and never appears in URLs. mpv is
-  started idle, and the token is handed to it over its private IPC socket
-  (`$XDG_RUNTIME_DIR/app/io.mpv.Mpv/`), so it never shows up on a command line (`ps`).
+## Tested on
 
-## How playback works
-
-JellyXR creates a plain X11 child window inside its own window and starts
-`flatpak run io.mpv.Mpv --wid=<that window>`. GTK4 itself cannot embed other windows,
-but X11 can. mpv decodes and draws the video there. Its own on-screen controller is
-off, and `data/jellyxr-bar.lua` draws JellyXR's control bar instead. JellyXR talks to
-mpv over JSON IPC for position, pause and stop.
-
-Defaults for this hardware (Adreno 750, no VA-API):
-`--hwdec=no --vo=gpu --gpu-api=opengl --gpu-context=x11egl`, plus
-`DISABLE_GAMESCOPE_WSI=1` for the embedded case. Otherwise gamescope's Vulkan layer
-sends the frames past X11, and the embedded window stays empty.
-
-Environment overrides:
-
-| Variable | Effect |
+| | |
 |---|---|
-| `JELLYXR_MPV_ARGS="--vo=… …"` | replace the video output options |
-| `JELLYXR_EMBED=0` | use a separate mpv window (with an in-app control bar) |
-| `GSK_RENDERER=gl` | use GTK's GPU renderer instead of the software one |
+| Device | Valve **Steam Frame**: Qualcomm ARM64 (aarch64), Adreno 750 GPU (Mesa freedreno / Turnip) |
+| OS | SteamOS 0.5.12 (build 20261214), read-only root filesystem, glibc 2.43 |
+| Display | X11 (`DISPLAY=:0`) inside gamescope |
+| Toolkit | GTK 4.20.3 (no libadwaita) |
+| Player | mpv 0.42.0 from Flathub (`io.mpv.Mpv`, user install) |
+| Server | Jellyfin 12.4.0 on the home network |
 
-## Memory
+Release builds are made on GitHub's Ubuntu 24.04 ARM64 runners (GTK 4.14, glibc 2.39), and they
+run on the Frame's newer GTK and glibc. Any ARM64 Linux with GTK ≥ 4.12, X11 and Flatpak should
+work, but only the Frame has been tested. On x86-64, build from source.
 
-GTK's GPU renderers cost a lot on this GPU: Vulkan 217 MB RSS, GL 156 MB. JellyXR uses
-the software (cairo) renderer and `GDK_DISABLE=gl,vulkan`, so the GPU drivers are never
-loaded. It limits glibc to 2 malloc arenas and returns freed memory to the system
-(`malloc_trim`) after a page closes, so it does not stay at its peak.
+## How it fits together
 
-Measured (PSS) in a scripted session against a real server:
+```
+ ┌──────────────── JellyXR (one GTK 4 process) ────────────────┐
+ │  pages, tiles, settings      ──HTTPS/HTTP (ureq, rustls)──▶  Jellyfin server
+ │  poster cache (4 threads)    ~/.cache/jellyxr/images         │
+ │  X11 child window ◀── mpv draws video here (--wid)           │
+ │        ▲  JSON IPC (position, tracks, token in a header)     │
+ └────────┼─────────────────────────────────────────────────────┘
+          │
+   flatpak run io.mpv.Mpv  +  data/jellyxr-bar.lua (the player controls, drawn by mpv)
+```
 
-| Situation | JellyXR |
+| Part | What it is |
 |---|---|
-| Home, idle | ~31 MB |
-| Library grid, 165 posters scrolled | ~62 MB (peak) |
-| Settings page open | ~51 MB |
-| Back on Home afterwards | ~35 MB |
+| `src/main.rs` | the window, pages (home, library, series, details), navigation, styling |
+| `src/api.rs` | Jellyfin API client: sign-in, items, playback reports, transcoding URLs |
+| `src/player.rs` | starts mpv, talks to it over IPC, reports progress, quality switching, Up Next |
+| `src/videohost.rs` | the X11 child window mpv draws into |
+| `src/settings.rs`, `src/settings_page.rs` | settings file and the profile/settings page |
+| `src/images.rs` | background poster downloads and disk cache |
+| `src/cursor.rs` | the custom pointers, drawn in code |
+| `src/net.rs` | detects home network / VPN / internet for the Auto video buffer |
+| `src/config.rs` | sign-in storage (`config.json`, `0600`) |
+| `data/jellyxr-bar.lua` | the in-video control bar and menus (an mpv script) |
+| `tools/` | test helpers: hidden test display, screenshots, clicks, memory, mpv IPC |
+| `scripts/` | release packaging and the one-line installer |
 
-During playback mpv is a separate process. For 1080p H.264 (14 Mbps, software decoding)
-it used ~255 MB PSS with a 96 MB read-ahead buffer and ~195 MB with the default 48 MB
-buffer (Settings → Advanced → Video buffer).
+## Contributing
 
-**Video buffer: Auto** (default) picks the size each time a video starts, from how the
-server is reached and the **Memory use** setting:
-
-| | Low | Balanced | High |
-|---|---|---|---|
-| Home network (private address, direct) | 32 MB | 48 MB | 96 MB |
-| VPN (tunnel interface, Tailscale) or internet | 64 MB | 96 MB | 192 MB |
-
-A fixed size (Small / Normal / Large / Huge) ignores both. **Low** memory also hides all
-pictures (tiles show title, episode number and series), uses 4 decoder threads, and
-measured ~26 MB on Home and ~44 MB in a scrolled 165-movie library (vs ~31 / ~62). In the headset the whole mpv process,
-including GPU buffers, used ~350 MB with the old 96 MB buffer.
+Bug reports and pull requests are welcome. [DEVELOPMENT.md](DEVELOPMENT.md) explains how to
+build, test (including taking screenshots of the app on a hidden display) and where things live.
+Ideas that are waiting for someone are listed in [docs/feature-ideas.md](docs/feature-ideas.md).
 
 ## License
 
@@ -135,17 +114,4 @@ version 3 of the License, or (at your option) any later version. See [LICENSE](L
 It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
 the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
-## Up Next and episode navigation
-
-Near the end of an episode an **Up Next** card appears in the player (bottom right) with the
-next episode's name and a countdown: **Play now** skips the wait, **Cancel** lets the episode
-end and closes the player as before. When the countdown runs out the next episode plays in the
-same player window, and the finished one is marked watched on the server. The card appears
-30 seconds before the end by default (15/30/45/60 in Settings → Playback), or when the credits
-start if your server marks them (Jellyfin media segments). **Countdown** (5–30 s, default 30) sets how long the card counts down before the next episode
-starts; it follows the video, so pausing pauses it, and if the episode ends first the next one
-starts then. Autoplay can be switched off there.
-
-On an episode's page the top bar has **Previous** (after Home) and **Next** (before the profile
-picture). They replace the page in place, so Back still returns to where you came from, and they
-hide at the first or last episode.
+JellyXR is not affiliated with the Jellyfin project or Valve.
