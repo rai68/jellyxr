@@ -3,7 +3,7 @@ name = "jellyxr"
 version = "0.1.0"
 edition = "2024"
 description = "Lightweight Jellyfin desktop client for VR desktops (GTK4, no web engine)"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 async-channel = "2.5.0"
