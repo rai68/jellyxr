@@ -1,0 +1,121 @@
+name: Bug report
+description: Something in JellyXR doesn't work as it should
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Most of the version details below are shown in JellyXR under
+        **profile (top right) → Debug**.
+
+        **Never paste your access token, password or `~/.config/jellyxr/config.json`.** For security
+        problems, use [private vulnerability reporting](https://github.com/rai68/jellyxr/security/advisories/new)
+        instead of this form.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What went wrong, and what did you expect instead?
+      placeholder: "When I tap Play now on the Up Next card, the player closes instead of playing the next episode."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a series and play an episode
+        2. Skip to the last minute
+        3. Tap "Play now" on the Up Next card
+    validations:
+      required: true
+
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where in the app?
+      options:
+        - Sign-in
+        - Home / browsing
+        - Episode or movie page
+        - Player (controls, quality, audio, subtitles)
+        - Up Next / autoplay
+        - Settings
+        - Install / update
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: JellyXR version
+      description: "Debug panel, first line (for example 0.1.0)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options:
+        - Steam Frame
+        - Other ARM64 Linux
+        - x86-64 Linux (built from source)
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS version
+      description: "On SteamOS, run `grep VERSION_ID /etc/os-release` in a terminal"
+      placeholder: "SteamOS 0.5.12"
+
+  - type: input
+    id: server
+    attributes:
+      label: Jellyfin server version
+      description: Debug panel → Jellyfin server
+      placeholder: "12.4.0"
+
+  - type: input
+    id: mpv
+    attributes:
+      label: mpv version
+      description: Debug panel → mpv (only needed for playback problems)
+      placeholder: "0.42.0 (Flathub)"
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed
+      description: Anything not on its default, for example renderer, video output, hardware decoding, memory use, quality, or extra mpv options.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Start JellyXR from a terminal with `~/.local/bin/jellyxr`, reproduce the problem, and paste
+        what it printed. Remove your server's address if you want to keep it private.
+      render: text
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: If you can, drag a screenshot here.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this isn't a duplicate.
+          required: true
+        - label: I removed any tokens, passwords and other private details from what I pasted.
+          required: true

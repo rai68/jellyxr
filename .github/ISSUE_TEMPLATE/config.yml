@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/rai68/jellyxr/security/advisories/new
+    about: Report security issues privately, not as a public issue.
+  - name: Jellyfin server problem
+    url: https://github.com/jellyfin/jellyfin/issues
+    about: Problems with the Jellyfin server itself (not this app) belong in the Jellyfin project.

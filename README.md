@@ -112,7 +112,7 @@ work, but only the Frame has been tested. On x86-64, build from source.
 
 ## Contributing
 
-Bug reports and pull requests are welcome. [DEVELOPMENT.md](DEVELOPMENT.md) explains how to
+Bug reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). [DEVELOPMENT.md](DEVELOPMENT.md) explains how to
 build, test (including taking screenshots of the app on a hidden display) and where things live.
 Ideas that are waiting for someone are listed in [docs/feature-ideas.md](docs/feature-ideas.md).
 

@@ -1,0 +1,53 @@
+name: Feature request
+description: Suggest something JellyXR could do
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ideas welcome! First check [docs/feature-ideas.md](https://github.com/rai68/jellyxr/blob/main/docs/feature-ideas.md):
+        many requests from the wider Jellyfin community are already written up there. If yours is,
+        say which one and add your use case.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem or situation, rather than the solution.
+      placeholder: "When I watch in a dark room I can't read the subtitles over bright scenes."
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like JellyXR to do?
+      placeholder: "An option for a dark box behind subtitles, in the subtitle menu."
+    validations:
+      required: true
+
+  - type: textarea
+    id: vr
+    attributes:
+      label: How would it work in the headset?
+      description: |
+        There's no keyboard in VR. Where would the button or setting go, and how would you use it
+        with only the pointer?
+
+  - type: textarea
+    id: others
+    attributes:
+      label: Do other Jellyfin apps do this?
+      description: Links to the official apps or other clients that have it help a lot.
+
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to build it?
+      options:
+        - "No, just suggesting"
+        - "Maybe, with some guidance"
+        - "Yes, I'd like to send a pull request"
+    validations:
+      required: true
