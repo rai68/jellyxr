@@ -1,6 +1,7 @@
 # Contributing to JellyXR
 
-Thanks for helping! Bug reports, ideas, docs fixes and code are all welcome.
+Thanks for helping! Bug reports, ideas, docs fixes and code are all welcome. Everyone taking part
+is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Reporting a bug or asking for a feature
 
@@ -14,7 +15,7 @@ shown in JellyXR under **profile → Debug**.
 - Problems with the Jellyfin server itself belong in
   [jellyfin/jellyfin](https://github.com/jellyfin/jellyfin/issues).
 - **Security problems** (for example, the access token leaking somewhere): please don't open a
-  public issue. Use GitHub's
+  public issue. See [SECURITY.md](SECURITY.md), and use GitHub's
   [private vulnerability reporting](https://github.com/rai68/jellyxr/security/advisories/new)
   instead.
 - **Never paste your access token, password or `~/.config/jellyxr/config.json`.** JellyXR doesn't
